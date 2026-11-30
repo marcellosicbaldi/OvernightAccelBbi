@@ -190,18 +190,15 @@ python -m jupyterlab
   `offline_processing/outputs/polar_quiet_ccf/`. PWA is not blood pressure and
   PPG pulse period is not ECG RR; overlapping windows are not independent.
 - Use [respiration.ipynb](offline_processing/respiration.ipynb) to compare
-  baseline wander (RIIV), pulse amplitude modulation (RIAV), and pulse-period
+  pulse-foot intensity variation (RIIV), pulse amplitude modulation (RIAV), and pulse-period
   variation (RIFV) as PPG-derived respiratory signals. It uses the HRV quiet
-  policy (bursts ≥2 s, +1 s guard, 1–5-minute windows), preserves the raw optical
-  baseline, and reports separate waveforms, spectra, rate estimates, quality,
-  and matched-window comparisons. Configure the existing `verity_sense_path`;
-  exports remain under `offline_processing/outputs/respiration/`. Sleep is
-  unverified, and inter-method agreement is not reference respiratory accuracy.
-  A fourth estimate, `RIIV_direct`, low-pass filters native raw PPG with a
-  window-specific cutoff below its estimated cardiac frequency. It records HR,
-  cutoff and cardiac-attenuation diagnostics and compares direct filtering with
-  the original feature methods. Outputs use the `_hrv_quiet_direct` suffix;
-  overlapping windows retain their own filtered waveforms and cutoffs.
+  policy (bursts ≥2 s, +1 s guard) with complete, non-overlapping 60-second
+  windows. Both filtering and peak search use 9–25 breaths/min. Zero padding
+  gives a 0.05 breaths/min FFT grid; the unpadded spacing remains 1/min for
+  60 seconds of data. Configure the existing `verity_sense_path`; waveforms,
+  spectra, rate/QC CSVs and comparisons stay under
+  `offline_processing/outputs/respiration/` with the `_60s_feet_9to25` suffix.
+  Sleep is unverified, and method agreement is not reference respiratory accuracy.
 - The diary workbook needs `Date`, `lightsoff`, and `wakeup` columns. `Date` is the
   date of lights off, including after-midnight entries. The interval is time in
   bed, not independently confirmed sleep.

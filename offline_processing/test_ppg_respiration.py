@@ -1,5 +1,4 @@
 """Synthetic respiration modulation, quiet geometry and missing-data checks."""
-from dataclasses import replace
 import unittest
 
 import matplotlib
@@ -10,7 +9,7 @@ import pandas as pd
 
 from ppg_respiration import (METHODS, RespirationConfig, analyze_respiration, derive_features,
                             extract_period_features, rate_spectrum, respiration_availability,
-                            respiration_quiet_periods, respiratory_runs)
+                            respiration_quiet_periods, respiratory_runs, TIME_COLUMNS, _windows)
 from respiration_plots import plot_comparison, plot_example, plot_waveforms, representative_window
 
 
@@ -48,7 +47,7 @@ def features(duration=1400):
                          "foot_time": START + pd.to_timedelta(ends, unit="s"),
                          "pwa_time": START + pd.to_timedelta(peak_t, unit="s"),
                          "pp_s": pp, "hr_bpm": 60 / pp, "valid": True, "artifact": False,
-                         "RIIV": 1000 + 10 * np.sin(2 * np.pi * .2 * peak_t),
+                         "RIIV": 1000 + 10 * np.sin(2 * np.pi * .2 * ends),
                          "RIAV": 50 + 5 * np.cos(2 * np.pi * .2 * peak_t), "RIFV": pp})
 
 
@@ -87,10 +86,20 @@ class QuietPeriodTests(unittest.TestCase):
 
     def test_configuration_rejects_impossible_settings(self):
         for args in ({"respiratory_band_hz": (.1, 2)}, {"max_window_s": 30},
+                     {"max_window_s": 300}, {"step_s": 30}, {"fft_grid_spacing_bpm": 0},
                      {"post_burst_guard_s": -1}, {"max_bad_fraction": 1.1},
                      {"filter_edge_guard_s": -1}, {"ppg_fs": 10}, {"min_beats": 2}):
             with self.assertRaises(ValueError):
                 RespirationConfig(**args)
+
+    def test_fixed_windows_never_add_an_overlapping_end_anchor(self):
+        config = RespirationConfig()
+        for duration, count in ((59, 0), (60, 1), (61, 1), (119, 1), (120, 2), (130, 2), (180, 3)):
+            windows = _windows(START, START + pd.Timedelta(seconds=duration), config)
+            self.assertEqual(len(windows), count)
+            for i, (a, b) in enumerate(windows):
+                self.assertEqual((a - START).total_seconds(), i * 60)
+                self.assertEqual((b - a).total_seconds(), 60)
 
 
 class FeatureTests(unittest.TestCase):
@@ -109,12 +118,23 @@ class FeatureTests(unittest.TestCase):
     def test_baseline_amplitude_and_pp_are_separate_quantities(self):
         raw, table = self.fixture()
         result = derive_features(raw, table)
-        np.testing.assert_allclose(result.RIIV, 1000)
+        np.testing.assert_allclose(result.RIIV, 990)
+        pd.testing.assert_series_equal(result.RIIV, result.raw_foot, check_names=False)
+        self.assertEqual(TIME_COLUMNS["RIIV"], "foot_time")
         np.testing.assert_allclose(result.RIAV, 20)
         np.testing.assert_allclose(result.RIFV, 1)
         self.assertTrue(result.valid.all())
         pd.testing.assert_series_equal(result.pwa_time, table.pwa_time)
         pd.testing.assert_series_equal(result.pp_time, table.pp_time)
+
+    def test_peak_changes_affect_riav_but_not_foot_riiv(self):
+        raw, table = self.fixture()
+        original = derive_features(raw, table)
+        changed = raw.copy()
+        changed.loc[table.pwa_time] += 20
+        updated = derive_features(changed, table)
+        np.testing.assert_allclose(updated.RIIV, original.RIIV)
+        np.testing.assert_allclose(updated.RIAV - original.RIAV, 20)
 
     def test_raw_dc_offset_survives_riiv_but_cancels_from_riav(self):
         raw, table = self.fixture()
@@ -138,10 +158,10 @@ class FeatureTests(unittest.TestCase):
     def test_full_shared_pulse_pipeline_retains_baseline_and_recovers_modulations(self):
         table, quality = extract_period_features(ppg_signal())
         self.assertGreater(len(table), 300)
-        self.assertAlmostEqual(table.loc[table.valid, "RIIV"].mean(), 1000, delta=5)
+        self.assertAlmostEqual(table.loc[table.valid, "RIIV"].mean(), 950, delta=10)
         runs = list(respiratory_runs(table))
         self.assertTrue(runs)
-        longest = max(runs, key=lambda run: len(run[0]))[0]
+        longest = max(runs, key=lambda run: len(run[0]))[1].iloc[:240]
         self.assertGreaterEqual(len(longest), 240)
         for method in METHODS:
             metrics, _ = rate_spectrum(longest[method])
@@ -149,22 +169,39 @@ class FeatureTests(unittest.TestCase):
 
 
 class SpectrumTests(unittest.TestCase):
-    def test_known_frequency_and_actual_resolution_without_zero_padding(self):
-        for duration in (60, 120, 300):
-            t = np.arange(duration * 4) / 4
-            m, _ = rate_spectrum(9000 + 2 * np.sin(2 * np.pi * .2 * t) + t * .01)
-            self.assertAlmostEqual(m["candidate_rate_bpm"], 12)
-            self.assertAlmostEqual(m["resolution_bpm"], 60 / duration)
-            self.assertGreater(m["peak_power_fraction"], .95)
+    def test_zero_padded_grid_preserves_honest_unpadded_spacing(self):
+        t = np.arange(240) / 4
+        m, spectrum = rate_spectrum(9000 + 2 * np.sin(2 * np.pi * .2 * t) + t * .01)
+        self.assertAlmostEqual(m["candidate_rate_bpm"], 12)
+        self.assertLessEqual(m["fft_grid_spacing_bpm"], .2)
+        self.assertAlmostEqual(m["fft_grid_spacing_bpm"], .05)
+        self.assertEqual(m["unpadded_bin_spacing_bpm"], 1)
+        self.assertEqual(m["n_fft"], 4800)
+        self.assertGreater(m["peak_power_fraction"], .95)
+        self.assertGreaterEqual(spectrum.frequency_hz.min(), 9 / 60 - 1e-12)
+        self.assertLessEqual(spectrum.frequency_hz.max(), 25 / 60 + 1e-12)
+
+    def test_sub_bin_peak_can_be_sampled_more_finely_without_claiming_new_information(self):
+        t = np.arange(240) / 4
+        m, _ = rate_spectrum(np.sin(2 * np.pi * (13.37 / 60) * t))
+        self.assertAlmostEqual(m["candidate_rate_bpm"], 13.37, delta=.05)
+        self.assertEqual(m["unpadded_bin_spacing_bpm"], 1)
+
+    def test_only_complete_sixty_second_windows_are_accepted(self):
+        for count in (239, 241, 1200):
+            with self.assertRaises(ValueError):
+                rate_spectrum(np.sin(np.arange(count)))
 
     def test_constant_modulation_cannot_generate_a_rate(self):
         with self.assertRaisesRegex(ValueError, "no_modulation_variance"):
-            rate_spectrum(np.ones(1200) * 1000)
+            rate_spectrum(np.ones(240) * 1000)
 
     def test_band_boundary_peak_is_identified(self):
-        t = np.arange(1200) / 4
-        m, _ = rate_spectrum(np.sin(2 * np.pi * .1 * t))
-        self.assertTrue(m["peak_at_band_boundary"])
+        t = np.arange(240) / 4
+        for bpm in (9, 25):
+            m, _ = rate_spectrum(np.sin(2 * np.pi * (bpm / 60) * t))
+            self.assertAlmostEqual(m["candidate_rate_bpm"], bpm)
+            self.assertTrue(m["peak_at_band_boundary"])
 
 
 class AnalysisTests(unittest.TestCase):
@@ -181,13 +218,14 @@ class AnalysisTests(unittest.TestCase):
             period = result["periods"].loc[row.quiet_period_id]
             self.assertGreaterEqual(row.start, period.start)
             self.assertLessEqual(row.end, period.end)
-            self.assertGreaterEqual(row.duration_s, 60)
-            self.assertLessEqual(row.duration_s, 300)
-            self.assertEqual(row.n_grid_samples, round(row.duration_s * 4))
+            self.assertEqual(row.duration_s, 60)
+            self.assertEqual(row.n_grid_samples, 240)
             signal = result["signals"].loc[result["signals"].signal_run_id == row.signal_run_id]
             self.assertGreaterEqual(row.start, signal.time.min())
             self.assertLessEqual(row.end, signal.time.max() + pd.Timedelta(seconds=.25))
         self.assertTrue((result["windows"].groupby("window_id").method.nunique() == 3).all())
+        unique = unique.sort_values("start")
+        self.assertTrue((unique.start.iloc[1:].to_numpy() >= unique.end.iloc[:-1].to_numpy()).all())
 
     def test_long_bad_beat_gap_splits_filtering_and_windows(self):
         table = features()
@@ -208,16 +246,15 @@ class AnalysisTests(unittest.TestCase):
 
     def test_beat_sampling_alias_risk_is_flagged(self):
         table = features()
-        t = (table.pwa_time - START).dt.total_seconds()
-        table["RIIV"] = 1000 + 2 * np.sin(2 * np.pi * .48 * t)
-        # At PP about 0.9s, safety*beat Nyquist ~=0.5Hz; 0.48 is below it.
-        result = self.analyze(table, RespirationConfig(beat_nyquist_safety=.7))
+        t = (table.foot_time - START).dt.total_seconds()
+        table["RIIV"] = 1000 + 2 * np.sin(2 * np.pi * .4 * t)
+        result = self.analyze(table, RespirationConfig(beat_nyquist_safety=.6))
         riiv = result["windows"].loc[result["windows"].method == "RIIV"]
         self.assertTrue(riiv.exclusion_reason.str.contains("nyquist").all())
 
     def test_weak_or_ambiguous_peak_keeps_candidate_but_withholds_accepted_rate(self):
         table = features()
-        t = (table.pwa_time - START).dt.total_seconds()
+        t = (table.foot_time - START).dt.total_seconds()
         table["RIIV"] = 1000 + np.sin(2 * np.pi * .2 * t) + np.sin(2 * np.pi * .35 * t)
         result = self.analyze(table, RespirationConfig(min_peak_power_fraction=.95))
         rejected = result["windows"].loc[(result["windows"].method == "RIIV") & ~result["windows"].included]
@@ -225,10 +262,20 @@ class AnalysisTests(unittest.TestCase):
         self.assertTrue(rejected.rate_bpm.isna().all())
         self.assertTrue(rejected.exclusion_reason.str.contains("weak_spectral").all())
 
+    def test_frequency_estimation_uses_filtered_modulation(self):
+        table = features()
+        t = (table.foot_time - START).dt.total_seconds()
+        # The stronger unfiltered component is near the lower filter edge;
+        # filtering makes the 15/min component dominate.
+        table["RIIV"] = 1000 + 20 * np.sin(2 * np.pi * .16 * t) + 18 * np.sin(2 * np.pi * .25 * t)
+        result = self.analyze(table)
+        riiv = result["windows"].loc[result["windows"].method == "RIIV"]
+        self.assertAlmostEqual(riiv.candidate_rate_bpm.median(), 15, delta=.15)
+
     def test_equal_period_summary_and_unique_duration_are_distinct_from_window_counts(self):
         result = self.analyze()
         summary = respiration_availability(result)
-        self.assertTrue((summary.unique_covered_min < summary.summed_window_min_counts_overlap).all())
+        np.testing.assert_allclose(summary.unique_covered_min, summary.summed_window_min_counts_overlap)
         self.assertTrue((summary.contributing_quiet_periods > 0).all())
         self.assertEqual(result["period_rates"].groupby(["quiet_period_id", "method"]).size().max(), 1)
 

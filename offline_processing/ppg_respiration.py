@@ -7,18 +7,18 @@ from dataclasses import asdict, dataclass
 
 import numpy as np
 import pandas as pd
+from scipy.fft import next_fast_len
 from scipy.signal import butter, detrend, periodogram, sosfiltfilt
 
 from analysis_windows import validate_intervals
-from gp_hrv import build_variable_windows
 from interburst_hrv import burst_free_segments
 from polar_ccf import CCFConfig, extract_beats, sensor_clock_index, union_duration_s
 
 
 METHODS = ("RIIV", "RIAV", "RIFV")
-LABELS = {"RIIV": "Baseline wander", "RIAV": "Pulse amplitude", "RIFV": "Pulse period / RSA proxy"}
-TIME_COLUMNS = {"RIIV": "pwa_time", "RIAV": "pwa_time", "RIFV": "pp_time"}
-COLORS = {"RIIV": "tab:blue", "RIAV": "tab:orange", "RIFV": "tab:green", "RIIV_direct": "tab:purple"}
+LABELS = {"RIIV": "Pulse-foot intensity", "RIAV": "Pulse amplitude", "RIFV": "Pulse period / RSA proxy"}
+TIME_COLUMNS = {"RIIV": "foot_time", "RIAV": "pwa_time", "RIFV": "pp_time"}
+COLORS = {"RIIV": "tab:blue", "RIAV": "tab:orange", "RIFV": "tab:green"}
 
 
 @dataclass(frozen=True)
@@ -27,7 +27,7 @@ class RespirationConfig:
     post_burst_guard_s: float = 1
     include_recording_edges: bool = True  # Matches gp_hrv's complement helper.
     min_window_s: float = 60
-    max_window_s: float = 300
+    max_window_s: float = 60
     step_s: float = 60
     fs: float = 4
     ppg_fs: float = 55
@@ -35,7 +35,8 @@ class RespirationConfig:
     raw_lowpass_hz: float = 8
     max_raw_gap_s: float = .1
     pulse_edge_guard_s: float = 5
-    respiratory_band_hz: tuple = (.1, .5)
+    respiratory_band_hz: tuple = (9 / 60, 25 / 60)
+    fft_grid_spacing_bpm: float = .05
     filter_order: int = 3
     filter_pad_s: float = 30
     filter_edge_guard_s: float = 10
@@ -49,7 +50,7 @@ class RespirationConfig:
     def __post_init__(self):
         positive = (self.min_window_s, self.max_window_s, self.step_s, self.fs, self.ppg_fs,
                     self.raw_lowpass_hz, self.max_raw_gap_s, self.max_beat_gap_s,
-                    self.filter_pad_s, self.peak_half_width_hz)
+                    self.filter_pad_s, self.peak_half_width_hz, self.fft_grid_spacing_bpm)
         if not all(np.isfinite(x) and x > 0 for x in positive):
             raise ValueError("Frequencies, window lengths, padding and gaps must be finite and positive")
         if not all(np.isfinite(x) and x >= 0 for x in (self.min_burst_duration_s,
@@ -58,9 +59,9 @@ class RespirationConfig:
         low, high = self.respiratory_band_hz
         if not (np.isfinite(low) and np.isfinite(high) and 0 < low < high < self.fs / 2):
             raise ValueError("Respiratory band must lie below resampling Nyquist")
-        if (self.min_window_s > self.max_window_s or self.step_s > self.max_window_s
+        if (self.min_window_s != self.max_window_s or self.step_s < self.max_window_s
                 or self.ppg_fs <= 20 or not high < self.raw_lowpass_hz < self.ppg_fs / 2):
-            raise ValueError("Inconsistent windows or waveform frequencies")
+            raise ValueError("Need a fixed window length, no overlap, and valid waveform frequencies")
         for name in ("filter_order", "min_beats"):
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value < (3 if name == "min_beats" else 1):
@@ -125,16 +126,22 @@ def respiration_quiet_periods(bursts, coverage, config=RespirationConfig()):
 
 
 def _windows(start, end, config):
-    return build_variable_windows(start, end, pd.Timedelta(seconds=config.min_window_s),
-                                  pd.Timedelta(seconds=config.max_window_s),
-                                  pd.Timedelta(seconds=config.step_s))
+    """Fixed windows on a regular start grid; discard incomplete trailing data.
+
+    Unlike the HRV variable-window helper, never add an end-anchored extra
+    window. In particular, a 130 s run gives [0,60), [60,120), not [70,130).
+    """
+    window = pd.Timedelta(seconds=config.max_window_s)
+    step = pd.Timedelta(seconds=config.step_s)
+    count = max(0, int((end - start - window) // step) + 1)
+    return [(start + i * step, start + i * step + window) for i in range(count)]
 
 
 def derive_features(waveform, beats):
     """Sample BASELINE-PRESERVING PPG at shared detected fiducials.
 
-    BW: mean of the raw peak and preceding foot; AM: their difference. Both
-    retain the peak timestamp. FM: onset-to-onset PP in seconds at its midpoint,
+    BW: the intensity at each foot, timestamped at that foot. AM: peak minus
+    preceding foot, timestamped at the peak. FM: PP in seconds at its midpoint,
     reusing the existing pipeline's interval convention (not ECG RR).
     """
     if not isinstance(waveform, pd.Series) or not isinstance(waveform.index, pd.DatetimeIndex):
@@ -160,7 +167,7 @@ def derive_features(waveform, beats):
     for name, time_column in (("raw_peak", "pwa_time"), ("raw_foot", "foot_time")):
         t = (pd.DatetimeIndex(result[time_column]) - origin).total_seconds()
         result[name] = np.interp(t, seconds, waveform.to_numpy())
-    result["RIIV"] = (result.raw_peak + result.raw_foot) / 2
+    result["RIIV"] = result.raw_foot
     result["RIAV"] = result.raw_peak - result.raw_foot
     result["RIFV"] = result.pp_s
     result["valid"] = (result.valid & np.isfinite(result[list(METHODS)]).all(axis=1)
@@ -202,8 +209,8 @@ def respiratory_runs(features, config=RespirationConfig()):
         part = good.iloc[first:stop]
         if len(part) < 2:
             continue
-        start = max(part.pp_time.iloc[0], part.pwa_time.iloc[0])
-        end = min(part.pp_time.iloc[-1], part.pwa_time.iloc[-1])
+        start = max(part[column].iloc[0] for column in set(TIME_COLUMNS.values()))
+        end = min(part[column].iloc[-1] for column in set(TIME_COLUMNS.values()))
         duration_s = (end - start).total_seconds()
         guard = int(round(config.filter_edge_guard_s * config.fs))
         count = int(np.floor(duration_s * config.fs)) + 1
@@ -224,21 +231,25 @@ def respiratory_runs(features, config=RespirationConfig()):
 
 
 def rate_spectrum(values, config=RespirationConfig()):
-    """Hann periodogram of UNFILTERED, linearly detrended modulation.
+    """Zero-padded Hann periodogram of a filtered, detrended modulation window.
 
-    Frequency-bin resolution = 60/window duration breaths/min; no zero padding.
-    The separate respiratory bandpass is for waveform visualization, not for
-    selecting the rate peak, so its transfer function does not favor band center.
+    Analyze_respiration supplies the respiratory-band filtered signal. The FFT
+    grid is <= fft_grid_spacing_bpm (default 0.05 breaths/min). Zero padding interpolates
+    the finite-window spectrum; it does not improve the data-limited resolving
+    power, whose unpadded bin spacing is 60/window duration (1/min for 60 s).
     """
     values = np.asarray(values, dtype=float)
-    if values.ndim != 1 or len(values) < config.min_window_s * config.fs or not np.isfinite(values).all():
+    if (values.ndim != 1 or len(values) != round(config.max_window_s * config.fs)
+            or not np.isfinite(values).all()):
         raise ValueError("Need a complete finite respiratory window")
     centered = detrend(values - values.mean(), type="linear")
     sd = float(np.std(centered))
     threshold = np.finfo(float).eps * max(1., np.max(abs(values))) * 100
     if sd <= threshold:
         raise ValueError("no_modulation_variance")
-    frequency, power = periodogram(centered, fs=config.fs, window="hann", detrend=False)
+    required_fft = int(np.ceil(config.fs * 60 / config.fft_grid_spacing_bpm))
+    n_fft = next_fast_len(max(len(values), required_fft))
+    frequency, power = periodogram(centered, fs=config.fs, window="hann", detrend=False, nfft=n_fft)
     low, high = config.respiratory_band_hz
     band = (frequency >= low - 1e-12) & (frequency <= high + 1e-12)
     f, p = frequency[band], power[band]
@@ -249,7 +260,8 @@ def rate_spectrum(values, config=RespirationConfig()):
     metrics = {"candidate_rate_bpm": float(f[peak] * 60), "peak_hz": float(f[peak]),
                "peak_power_fraction": float(p[near].sum() / p.sum()),
                "peak_at_band_boundary": peak in (0, len(f) - 1),
-               "modulation_sd": sd, "resolution_bpm": config.fs / len(values) * 60}
+               "modulation_sd": sd, "fft_grid_spacing_bpm": config.fs / n_fft * 60,
+               "unpadded_bin_spacing_bpm": config.fs / len(values) * 60, "n_fft": n_fft}
     return metrics, pd.DataFrame({"frequency_hz": f, "power": p})
 
 
@@ -327,7 +339,7 @@ def analyze_respiration(ppg, quiet, config=RespirationConfig(), feature_extracto
                 good = support.loc[support.valid]
                 bad_fraction = 1 - support.valid.mean() if len(support) else 1.
                 median_pp = float(good.pp_s.median()) if len(good) else np.nan
-                window = raw_run.loc[(raw_run.index >= start) & (raw_run.index < end)]
+                window = filtered_run.loc[(filtered_run.index >= start) & (filtered_run.index < end)]
                 common_reasons = []
                 if len(good) < config.min_beats:
                     common_reasons.append("too_few_beats")
@@ -364,7 +376,8 @@ def analyze_respiration(ppg, quiet, config=RespirationConfig(), feature_extracto
     columns = ["window_id", "quiet_period_id", "signal_run_id", "method", "start", "end", "duration_s",
                "n_grid_samples", "n_beats_support", "n_bad_beats_support", "bad_fraction", "max_beat_gap_s",
                "median_pp_s", "beat_nyquist_hz_approx", "candidate_rate_bpm", "rate_bpm", "peak_hz",
-               "peak_power_fraction", "peak_at_band_boundary", "modulation_sd", "resolution_bpm",
+               "peak_power_fraction", "peak_at_band_boundary", "modulation_sd", "fft_grid_spacing_bpm",
+               "unpadded_bin_spacing_bpm", "n_fft",
                "included", "exclusion_reason"]
     windows = pd.DataFrame(records).reindex(columns=columns)
     windows["included"] = windows.included.astype(bool)
@@ -381,7 +394,7 @@ def analyze_respiration(ppg, quiet, config=RespirationConfig(), feature_extracto
     comparison["all_methods_included"] = comparison.notna().all(axis=1)
     return {"periods": periods, "features": pd.concat(all_features, ignore_index=True) if all_features else pd.DataFrame(),
             "signals": signals, "windows": windows, "spectra": spectra,
-            "period_rates": period_rates, "comparison": comparison, "config": asdict(config)}
+            "period_rates": period_rates, "comparison": comparison, "methods": METHODS, "config": asdict(config)}
 
 
 def respiration_availability(result):
