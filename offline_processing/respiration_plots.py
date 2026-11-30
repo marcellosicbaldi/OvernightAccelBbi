@@ -24,7 +24,7 @@ def representative_window(result, window_id=None):
 
 
 def plot_recording(detection, result, raw_ppg):
-    """ACC, filtered PPG with paired fiducials, and RIIV/RIFV window rates.
+    """ACC, filtered PPG with paired fiducials, and RIIV/RIAV/RIFV window rates.
 
     Reconstruct the analysis waveform within each detected quiet period so
     the fiducials sit on the exact PPG used to measure them. A whole-recording
@@ -59,7 +59,7 @@ def plot_recording(detection, result, raw_ppg):
     axes[1].plot(context.index.to_numpy(dtype="datetime64[ns]"), context, color=".35", lw=.5,
                  label=f"PPG ({config.raw_highpass_hz:g}–{config.raw_lowpass_hz:g} Hz)")
 
-    for method in ("RIIV", "RIFV"):
+    for method in METHODS:
         part = result["windows"].loc[result["windows"].method == method].sort_values("start")
         label = method
         for _, run in part.groupby(["quiet_period_id", "signal_run_id"], sort=False):
@@ -72,9 +72,9 @@ def plot_recording(detection, result, raw_ppg):
                 title=f"{config.raw_highpass_hz:g}–{config.raw_lowpass_hz:g} Hz PPG; quiet-period onsets and peaks; movement bursts in red")
     axes[1].legend(ncol=4, fontsize=9, loc="upper right")
     axes[2].set(ylabel="Estimated breaths/min", xlabel="Polar sensor clock (declared UTC)",
-                title="Quality-screened RIIV and RIFV estimates; lines within continuous quiet runs")
+                title="Quality-screened RIIV, RIAV and RIFV estimates; lines within continuous quiet runs")
     if axes[2].lines:
-        axes[2].legend(ncol=2, loc="upper right")
+        axes[2].legend(ncol=3, loc="upper right")
     fig.tight_layout()
     return fig
 
