@@ -23,29 +23,58 @@ def representative_window(result, window_id=None):
     return selected
 
 
-def plot_recording(detection, result):
+def plot_recording(detection, result, raw_ppg):
+    """ACC, filtered PPG with paired fiducials, and RIIV/RIFV window rates.
+
+    Reconstruct the analysis waveform within each detected quiet period so
+    the fiducials sit on the exact PPG used to measure them. A whole-recording
+    filtered trace supplies movement/unanalyzed context outside those periods.
+    Rate lines join successive windows within a run, breaking at QC exclusions.
+    """
     fig, axes = plt.subplots(3, 1, sharex=True, figsize=(15, 8))
     for part in detection["signals"]:
         series = part["magnitude"].iloc[::10]
         axes[0].plot(series.index, series, color=".35", lw=.5)
-    for burst in detection["bursts"].itertuples():
+    for i, burst in enumerate(detection["bursts"].itertuples()):
         axes[0].axvspan(burst.start, burst.end, color="tab:red", alpha=.3)
-    for quiet in result["periods"].itertuples():
-        if quiet.long_enough:
-            axes[1].axvspan(quiet.start, quiet.end, color="tab:blue", alpha=.15)
-    for run_id, run in result["signals"].groupby("signal_run_id"):
-        axes[1].plot([run.time.iloc[0], run.time.iloc[-1]], [.3 + .3 * (run_id % 2)] * 2,
-                     color="tab:green", lw=3)
-    for method in result.get("methods", METHODS):
-        part = result["windows"].loc[(result["windows"].method == method) & result["windows"].included]
-        axes[2].scatter(part.start + (part.end - part.start) / 2, part.rate_bpm,
-                        s=14, alpha=.65, color=COLORS[method], label=method)
+        axes[1].axvspan(burst.start, burst.end, color="tab:red", alpha=.3,
+                       label="Movement bursts" if i == 0 else "_nolegend_")
+
+    config = RespirationConfig(**result["config"])
+    context = prepare_measurement_ppg(raw_ppg, config)
+    features = result["features"]
+    if not features.empty:
+        for quiet_id in features.quiet_period_id.unique():
+            period = result["periods"].loc[quiet_id]
+            raw_period = raw_ppg.loc[(raw_ppg.index >= period.start) & (raw_ppg.index < period.end)]
+            waveform = prepare_measurement_ppg(raw_period, config)
+            # NumPy datetimes avoid per-sample Python datetime conversion for
+            # the full-rate overnight trace; timezone-aware inputs map to UTC.
+            axes[1].plot(waveform.index.to_numpy(dtype="datetime64[ns]"), waveform, color=".35", lw=.5)
+            context.loc[(context.index >= period.start) & (context.index < period.end)] = np.nan
+        axes[1].scatter(features.foot_time, features.raw_foot, marker="v", s=9,
+                        color="tab:orange", alpha=.7, zorder=3, label="Onsets")
+        axes[1].scatter(features.pwa_time, features.raw_peak, marker="^", s=9,
+                        color="tab:blue", alpha=.7, zorder=3, label="Peaks")
+    axes[1].plot(context.index.to_numpy(dtype="datetime64[ns]"), context, color=".35", lw=.5,
+                 label=f"PPG ({config.raw_highpass_hz:g}–{config.raw_lowpass_hz:g} Hz)")
+
+    for method in ("RIIV", "RIFV"):
+        part = result["windows"].loc[result["windows"].method == method].sort_values("start")
+        label = method
+        for _, run in part.groupby(["quiet_period_id", "signal_run_id"], sort=False):
+            axes[2].plot(run.start + (run.end - run.start) / 2,
+                         run.rate_bpm.where(run.included), "o-", ms=3, lw=.8,
+                         alpha=.75, color=COLORS[method], label=label)
+            label = "_nolegend_"
     axes[0].set(ylabel="ACC magnitude (g)", title="Whole Polar recording; sleep unverified — all detected bursts in red")
-    axes[1].set(yticks=[], ylim=(0, 1), ylabel="Quiet/support",
-                title="Blue: HRV quiet periods ≥minimum; green: continuous support after pulse QC / filter-edge trimming")
+    axes[1].set(ylabel="Filtered PPG (optical units)",
+                title=f"{config.raw_highpass_hz:g}–{config.raw_lowpass_hz:g} Hz PPG; quiet-period onsets and peaks; movement bursts in red")
+    axes[1].legend(ncol=4, fontsize=9, loc="upper right")
     axes[2].set(ylabel="Estimated breaths/min", xlabel="Polar sensor clock (declared UTC)",
-                title="Quality-screened window estimates; methods may have different coverage")
-    axes[2].legend(ncol=len(result.get("methods", METHODS)))
+                title="Quality-screened RIIV and RIFV estimates; lines within continuous quiet runs")
+    if axes[2].lines:
+        axes[2].legend(ncol=2, loc="upper right")
     fig.tight_layout()
     return fig
 
