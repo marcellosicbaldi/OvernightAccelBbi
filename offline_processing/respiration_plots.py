@@ -3,7 +3,7 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 
-from ppg_respiration import COLORS, METHODS
+from ppg_respiration import COLORS, METHODS, RespirationConfig, prepare_measurement_ppg
 
 
 def representative_window(result, window_id=None):
@@ -60,16 +60,21 @@ def plot_example(raw_ppg, result, selected=None):
         return fig
     row = selected.iloc[0]
     preview_end = min(row.start + pd.Timedelta(seconds=30), row.end)
-    preview = raw_ppg.loc[row.start:preview_end] * result["config"]["polarity"]
+    period = result["periods"].loc[row.quiet_period_id]
+    raw_period = raw_ppg.loc[(raw_ppg.index >= period.start) & (raw_ppg.index < period.end)]
+    measurement = prepare_measurement_ppg(raw_period, RespirationConfig(**result["config"]))
+    preview = measurement.loc[row.start:preview_end]
     features = result["features"]
     points = features.loc[(features.quiet_period_id == row.quiet_period_id)
                           & (features.foot_time >= row.start) & (features.pwa_time < preview_end)]
-    axes[0].plot((preview.index - row.start).total_seconds(), preview, color=".4", lw=.7, label="Raw PPG (chosen polarity)")
+    axes[0].plot((preview.index - row.start).total_seconds(), preview, color=".4", lw=.7,
+                 label=f"Measurement PPG ({result['config']['raw_highpass_hz']:g}–{result['config']['raw_lowpass_hz']:g} Hz)")
     for value, time, marker in (("raw_peak", "pwa_time", "^"), ("raw_foot", "foot_time", "v")):
-        axes[0].scatter((points[time] - row.start).dt.total_seconds(), points[value], marker=marker, s=20, label=value)
+        axes[0].scatter((points[time] - row.start).dt.total_seconds(), points[value], marker=marker, s=20,
+                         label="Measured " + value.removeprefix("raw_"))
     axes[0].plot((points.foot_time - row.start).dt.total_seconds(), points.RIIV, "o-", ms=2, label="RIIV feet")
-    axes[0].set(title=f"Window {row.window_id}, quiet period {row.quiet_period_id}: {row.start:%Y-%m-%d %H:%M:%S} — raw 30 s detail",
-                ylabel="PPG optical units", xlabel="Seconds from window start")
+    axes[0].set(title=f"Window {row.window_id}, quiet period {row.quiet_period_id}: {row.start:%Y-%m-%d %H:%M:%S} — measurement PPG, 30 s detail",
+                ylabel="Filtered PPG (optical units)", xlabel="Seconds from window start")
     axes[0].legend(ncol=4, fontsize=9)
     data = result["signals"]
     window = data.loc[(data.signal_run_id == row.signal_run_id) & (data.time >= row.start) & (data.time < row.end)]

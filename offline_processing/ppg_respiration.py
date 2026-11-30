@@ -32,6 +32,7 @@ class RespirationConfig:
     fs: float = 4
     ppg_fs: float = 55
     polarity: int = -1
+    raw_highpass_hz: float = .08
     raw_lowpass_hz: float = 8
     max_raw_gap_s: float = .1
     pulse_edge_guard_s: float = 5
@@ -49,7 +50,7 @@ class RespirationConfig:
 
     def __post_init__(self):
         positive = (self.min_window_s, self.max_window_s, self.step_s, self.fs, self.ppg_fs,
-                    self.raw_lowpass_hz, self.max_raw_gap_s, self.max_beat_gap_s,
+                    self.raw_highpass_hz, self.raw_lowpass_hz, self.max_raw_gap_s, self.max_beat_gap_s,
                     self.filter_pad_s, self.peak_half_width_hz, self.fft_grid_spacing_bpm)
         if not all(np.isfinite(x) and x > 0 for x in positive):
             raise ValueError("Frequencies, window lengths, padding and gaps must be finite and positive")
@@ -60,7 +61,8 @@ class RespirationConfig:
         if not (np.isfinite(low) and np.isfinite(high) and 0 < low < high < self.fs / 2):
             raise ValueError("Respiratory band must lie below resampling Nyquist")
         if (self.min_window_s != self.max_window_s or self.step_s < self.max_window_s
-                or self.ppg_fs <= 20 or not high < self.raw_lowpass_hz < self.ppg_fs / 2):
+                or self.ppg_fs <= 20
+                or not self.raw_highpass_hz < low < high < self.raw_lowpass_hz < self.ppg_fs / 2):
             raise ValueError("Need a fixed window length, no overlap, and valid waveform frequencies")
         for name in ("filter_order", "min_beats"):
             value = getattr(self, name)
@@ -138,7 +140,7 @@ def _windows(start, end, config):
 
 
 def derive_features(waveform, beats):
-    """Sample BASELINE-PRESERVING PPG at shared detected fiducials.
+    """Sample the measurement-filtered PPG at shared detected fiducials.
 
     BW: the intensity at each foot, timestamped at that foot. AM: peak minus
     preceding foot, timestamped at the peak. FM: PP in seconds at its midpoint,
@@ -175,19 +177,36 @@ def derive_features(waveform, beats):
     return result
 
 
+def prepare_measurement_ppg(ppg, config=RespirationConfig(), grid=None):
+    """Regularize and apply the measurement-only 0.08-8 Hz zero-phase bandpass.
+
+    Reused for feature extraction and the diagnostic PPG plot. Passing the
+    detection grid keeps the two waveform branches exactly time-aligned.
+    """
+    source_time = (ppg.index - ppg.index[0]).total_seconds().to_numpy()
+    if grid is None:
+        count = int(np.floor(source_time[-1] * config.ppg_fs)) + 1
+        grid = ppg.index[0] + pd.to_timedelta(np.arange(count) / config.ppg_fs, unit="s")
+    grid_time = (grid - ppg.index[0]).total_seconds().to_numpy()
+    raw = config.polarity * np.interp(grid_time, source_time, ppg.to_numpy(dtype=float))
+    sos = butter(3, [config.raw_highpass_hz, config.raw_lowpass_hz],
+                 btype="bandpass", fs=config.ppg_fs, output="sos")
+    return pd.Series(sosfiltfilt(sos, raw), index=grid, name="measurement_ppg")
+
+
 def extract_period_features(ppg, config=RespirationConfig()):
-    """Use shared pulse detection, but never its high-passed values for BW/AM."""
+    """Detect pulses separately; measure RIIV/RIAV on 0.08-8 Hz zero-phase PPG.
+
+    The measurement branch uses a third-order Butterworth bandpass applied
+    forward/backward in SOS form. It removes DC and slow drift while retaining
+    the respiratory band. Detection still uses its existing 0.5-8 Hz waveform.
+    """
     beat_config = CCFConfig(pp_min_s=.3, pp_max_s=2)
     beats, pulse_waveform, quality = extract_beats(
         ppg, fs=config.ppg_fs, config=beat_config, polarity=config.polarity,
         max_raw_gap_s=config.max_raw_gap_s, edge_guard_s=config.pulse_edge_guard_s)
-    source_time = (ppg.index - ppg.index[0]).total_seconds().to_numpy()
-    grid_time = (pulse_waveform.index - ppg.index[0]).total_seconds().to_numpy()
-    raw = config.polarity * np.interp(grid_time, source_time, ppg.to_numpy(dtype=float))
-    # Remove only high-frequency waveform noise. DC/respiratory baseline is kept.
-    sos = butter(3, config.raw_lowpass_hz, fs=config.ppg_fs, output="sos")
-    preserved = pd.Series(sosfiltfilt(sos, raw), index=pulse_waveform.index)
-    return derive_features(preserved, beats), quality
+    measured = prepare_measurement_ppg(ppg, config, grid=pulse_waveform.index)
+    return derive_features(measured, beats), quality
 
 
 def respiratory_runs(features, config=RespirationConfig()):

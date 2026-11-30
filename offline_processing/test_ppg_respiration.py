@@ -87,6 +87,7 @@ class QuietPeriodTests(unittest.TestCase):
     def test_configuration_rejects_impossible_settings(self):
         for args in ({"respiratory_band_hz": (.1, 2)}, {"max_window_s": 30},
                      {"max_window_s": 300}, {"step_s": 30}, {"fft_grid_spacing_bpm": 0},
+                     {"raw_highpass_hz": 0}, {"raw_highpass_hz": .15}, {"raw_highpass_hz": 8},
                      {"post_burst_guard_s": -1}, {"max_bad_fraction": 1.1},
                      {"filter_edge_guard_s": -1}, {"ppg_fs": 10}, {"min_beats": 2}):
             with self.assertRaises(ValueError):
@@ -136,7 +137,7 @@ class FeatureTests(unittest.TestCase):
         np.testing.assert_allclose(updated.RIIV, original.RIIV)
         np.testing.assert_allclose(updated.RIAV - original.RIAV, 20)
 
-    def test_raw_dc_offset_survives_riiv_but_cancels_from_riav(self):
+    def test_provided_waveform_offset_survives_feature_math_but_cancels_from_riav(self):
         raw, table = self.fixture()
         a, b = derive_features(raw, table), derive_features(raw + 10000, table)
         np.testing.assert_allclose(b.RIIV - a.RIIV, 10000)
@@ -155,10 +156,10 @@ class FeatureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Inconsistent pulse pairing"):
             derive_features(raw, table)
 
-    def test_full_shared_pulse_pipeline_retains_baseline_and_recovers_modulations(self):
+    def test_full_shared_pulse_pipeline_removes_dc_and_recovers_modulations(self):
         table, quality = extract_period_features(ppg_signal())
         self.assertGreater(len(table), 300)
-        self.assertAlmostEqual(table.loc[table.valid, "RIIV"].mean(), 950, delta=10)
+        self.assertAlmostEqual(table.loc[table.valid, "RIIV"].mean(), -50, delta=10)
         runs = list(respiratory_runs(table))
         self.assertTrue(runs)
         longest = max(runs, key=lambda run: len(run[0]))[1].iloc[:240]
@@ -166,6 +167,31 @@ class FeatureTests(unittest.TestCase):
         for method in METHODS:
             metrics, _ = rate_spectrum(longest[method])
             self.assertAlmostEqual(metrics["candidate_rate_bpm"], 12, delta=1)
+
+    def test_measurement_bandpass_removes_input_dc_without_changing_pulse_times(self):
+        raw = ppg_signal(180)
+        original, _ = extract_period_features(raw)
+        shifted, _ = extract_period_features(raw + 10000)
+        for name in ("foot_time", "pwa_time", "pp_time", "RIFV"):
+            pd.testing.assert_series_equal(original[name], shifted[name])
+        np.testing.assert_allclose(original.RIIV, shifted.RIIV, atol=1e-6)
+        np.testing.assert_allclose(original.RIAV, shifted.RIAV, atol=1e-6)
+
+    def test_measurement_bandpass_attenuates_slow_drift_but_preserves_respiration(self):
+        t = np.arange(55 * 420) / 55
+        phase = 2 * np.pi * t + .3 * np.sin(2 * np.pi * .2 * t)
+        raw = pd.Series(-(1000 + 150 * np.sin(2 * np.pi * .02 * t)
+                          + 30 * np.sin(2 * np.pi * .2 * t) + 50 * np.sin(phase)),
+                        index=START + pd.to_timedelta(t, unit="s"))
+        table, _ = extract_period_features(raw)
+        seconds = (table.foot_time - START).dt.total_seconds().to_numpy()
+        middle = (seconds >= 60) & (seconds < 360) & table.valid.to_numpy()
+        x = seconds[middle]
+        design = np.column_stack([np.ones(len(x)), np.sin(2*np.pi*.02*x), np.cos(2*np.pi*.02*x),
+                                   np.sin(2*np.pi*.2*x), np.cos(2*np.pi*.2*x)])
+        coefficients = np.linalg.lstsq(design, table.RIIV.to_numpy()[middle], rcond=None)[0]
+        self.assertLess(np.linalg.norm(coefficients[1:3]), 1.)
+        self.assertAlmostEqual(np.linalg.norm(coefficients[3:5]), 30., delta=3.)
 
 
 class SpectrumTests(unittest.TestCase):
