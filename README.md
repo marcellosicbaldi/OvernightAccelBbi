@@ -194,13 +194,15 @@ python -m jupyterlab
   variation (RIFV) as PPG-derived respiratory signals. It uses the HRV quiet
   policy (bursts ≥2 s, +1 s guard) with complete, non-overlapping 60-second
   windows. RIIV and RIAV are measured on PPG filtered at 0.08–8 Hz using a
-  third-order Butterworth applied forward/backward for zero phase. Pulse
-  detection uses its separate 0.5–8 Hz waveform. Respiratory-signal filtering
+  third-order Butterworth applied forward/backward for zero phase. The shared
+  `get_peak_onset` and its helpers match the local notebook implementation;
+  respiration detects and measures pulses on this same 0.08–8 Hz waveform.
+  Respiratory-signal filtering
   and peak search use 9–25 breaths/min. Zero padding
   gives a 0.05 breaths/min FFT grid; the unpadded spacing remains 1/min for
   60 seconds of data. Configure the existing `verity_sense_path`; waveforms,
   spectra, rate/QC CSVs and comparisons stay under
-  `offline_processing/outputs/respiration/` with the `_60s_feet_9to25_ppg008to8` suffix.
+  `offline_processing/outputs/respiration/` with the `_60s_feet_9to25_ppg008to8_notebookdet` suffix.
   Sleep is unverified, and method agreement is not reference respiratory accuracy.
 - The diary workbook needs `Date`, `lightsoff`, and `wakeup` columns. `Date` is the
   date of lights off, including after-midnight entries. The interval is time in

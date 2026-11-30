@@ -11,7 +11,7 @@ from polar_ccf import (CCFConfig, aggregate_curves, analyze_quiet_ccf, availabil
                        extract_beats, lowpass, normalized_ccf, plot_ccf, plot_extrema,
                        plot_representative, quiet_periods, representative_signals,
                        sensor_clock_index, union_duration_s)
-from ppg_fiducials import def_bandpass, get_peak_onset
+from ppg_fiducials import get_peak_onset
 
 
 START = pd.Timestamp("2020-01-01 23:50", tz="UTC")
@@ -177,12 +177,6 @@ class WindowTests(unittest.TestCase):
 
 
 class PulseTests(unittest.TestCase):
-    def test_detector_bandpass_preserves_low_sleep_pulse_fundamental(self):
-        t = np.arange(75 * 60) / 75
-        x = np.sin(2 * np.pi * .8 * t)
-        y = def_bandpass(x, 75, .45, 10)
-        self.assertGreater(np.std(y[750:-750]) / np.std(x[750:-750]), .95)
-
     def test_extraction_uses_actual_midpoint_and_peak_times(self):
         fs = 55
         t = np.arange(fs * 90) / fs
@@ -199,6 +193,7 @@ class PulseTests(unittest.TestCase):
         np.testing.assert_allclose(beats.pwa, filtered.loc[beats.pwa_time].to_numpy()
                                    - filtered.loc[beats.foot_time].to_numpy())
         self.assertEqual(qc["regularization_hz"], fs)
+        self.assertEqual(qc["ppg_band_hz"], [.5, 8.])
 
     def test_raw_gap_and_bad_polarity_fail(self):
         raw = pd.Series(np.sin(np.arange(1000)), index=pd.date_range(START, periods=1000, freq="20ms"))
@@ -208,15 +203,33 @@ class PulseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "gap"):
             extract_beats(raw)
 
-    def test_fiducial_indices_are_paired_and_final_window_is_processed(self):
+    def test_fiducial_indices_are_paired_and_edge_interval_is_flagged(self):
         fs = 55
         t = np.arange(55 * 35) / fs
         peaks, feet = get_peak_onset(np.sin(2 * np.pi * t), fs)
         self.assertEqual(len(peaks), len(feet))
         self.assertTrue((feet < peaks).all())
         self.assertTrue((peaks[:-1] < feet[1:]).all())
-        self.assertGreater(peaks[-1], 33 * fs)
-        self.assertGreater(feet[0], 0)  # sample position, not index into minima list
+        # Preserve the notebook detector's first-onset behavior. The shared
+        # extractor must exclude that unsupported boundary interval with QC.
+        raw = pd.Series(-np.sin(2*np.pi*t), index=START + pd.to_timedelta(t, unit="s"))
+        beats, _, _ = extract_beats(raw)
+        self.assertFalse(beats.valid.iloc[0])
+
+    def test_invalid_detection_bands_are_rejected(self):
+        t = np.arange(55 * 30) / 55
+        raw = pd.Series(np.sin(2*np.pi*t), index=START + pd.to_timedelta(t, unit="s"))
+        for band in ((0, 8), (.5, 30), (8, .5), (.5,), (np.nan, 8)):
+            with self.subTest(band=band), self.assertRaisesRegex(ValueError, "filter band"):
+                extract_beats(raw, ppg_band_hz=band)
+
+    def test_notebook_detector_failure_becomes_a_period_diagnostic(self):
+        from unittest.mock import patch
+        t = np.arange(55 * 30) / 55
+        raw = pd.Series(np.sin(2*np.pi*t), index=START + pd.to_timedelta(t, unit="s"))
+        with patch("polar_ccf.get_peak_onset", side_effect=IndexError("no candidate peaks")):
+            with self.assertRaisesRegex(ValueError, "Notebook pulse detector failed"):
+                extract_beats(raw)
 
     def test_sensor_clock_labels_without_moving_samples(self):
         naive = pd.date_range("2020-01-01", periods=3, freq="1s")

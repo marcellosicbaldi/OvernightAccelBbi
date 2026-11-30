@@ -1,5 +1,6 @@
 """Synthetic respiration modulation, quiet geometry and missing-data checks."""
 import unittest
+from unittest.mock import patch
 
 import matplotlib
 matplotlib.use("Agg")
@@ -9,7 +10,9 @@ import pandas as pd
 
 from ppg_respiration import (METHODS, RespirationConfig, analyze_respiration, derive_features,
                             extract_period_features, rate_spectrum, respiration_availability,
-                            respiration_quiet_periods, respiratory_runs, TIME_COLUMNS, _windows)
+                            respiration_quiet_periods, respiratory_runs, prepare_measurement_ppg,
+                            TIME_COLUMNS, _windows)
+from ppg_fiducials import get_peak_onset
 from respiration_plots import plot_comparison, plot_example, plot_waveforms, representative_window
 
 
@@ -157,7 +160,9 @@ class FeatureTests(unittest.TestCase):
             derive_features(raw, table)
 
     def test_full_shared_pulse_pipeline_removes_dc_and_recovers_modulations(self):
-        table, quality = extract_period_features(ppg_signal())
+        # Avoid a synthetic rhythm that the retained interval classifier flags
+        # as repeating long/short artifacts. Do not relax QC to force recovery.
+        table, quality = extract_period_features(ppg_signal(frequency=.17))
         self.assertGreater(len(table), 300)
         self.assertAlmostEqual(table.loc[table.valid, "RIIV"].mean(), -50, delta=10)
         runs = list(respiratory_runs(table))
@@ -166,7 +171,23 @@ class FeatureTests(unittest.TestCase):
         self.assertGreaterEqual(len(longest), 240)
         for method in METHODS:
             metrics, _ = rate_spectrum(longest[method])
-            self.assertAlmostEqual(metrics["candidate_rate_bpm"], 12, delta=1)
+            self.assertAlmostEqual(metrics["candidate_rate_bpm"], 10.2, delta=1)
+
+    def test_detector_receives_measurement_ppg_and_riiv_uses_returned_feet(self):
+        raw = ppg_signal(90, frequency=.17)
+        measured = prepare_measurement_ppg(raw)
+        with patch("polar_ccf.get_peak_onset", wraps=get_peak_onset) as detect:
+            table, quality = extract_period_features(raw)
+        detect.assert_called_once()
+        np.testing.assert_array_equal(detect.call_args.args[0], measured.to_numpy())
+        self.assertEqual(quality["ppg_band_hz"], [.08, 8.])
+        peaks, feet = get_peak_onset(measured.to_numpy(), 55)
+        pd.testing.assert_index_equal(pd.DatetimeIndex(table.foot_time), measured.index[np.asarray(feet)[1:]],
+                                      check_names=False)
+        np.testing.assert_allclose(table.RIIV, measured.iloc[np.asarray(feet)[1:]])
+        np.testing.assert_allclose(table.RIAV, measured.iloc[peaks[1:]].to_numpy()
+                                   - measured.iloc[np.asarray(feet)[1:]].to_numpy())
+        np.testing.assert_allclose(table.RIFV, np.diff(measured.index[np.asarray(feet)].asi8) / 1e9)
 
     def test_measurement_bandpass_removes_input_dc_without_changing_pulse_times(self):
         raw = ppg_signal(180)

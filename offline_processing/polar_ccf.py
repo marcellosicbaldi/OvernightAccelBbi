@@ -101,16 +101,11 @@ def quiet_periods(bursts, coverage, config=CCFConfig()):
     return pieces
 
 
-def extract_beats(ppg, *, fs=55, config=CCFConfig(), polarity=-1,
-                  max_raw_gap_s=.1, edge_guard_s=5):
-    """Reuse polar.ipynb's 0.5-8 Hz/order-3 preprocessing and paired fiducials.
+def prepare_ppg(ppg, *, fs=55, ppg_band_hz=(.5, 8), polarity=-1, max_raw_gap_s=.1):
+    """Regularize on the sensor clock and apply order-3 zero-phase Butterworth.
 
-    Regularize the waveform at fs on its original clock before detection.
-    PP is onset-to-onset, timestamped at the interval MIDPOINT. PWA is the
-    filtered peak minus its paired foot, timestamped at that PEAK. Retain these
-    distinct physical times for independent interpolation onto one 4 Hz grid.
-    No invented first PP, rolling mean, peak correction, or clock shift is used.
-    Interval classifier flags are retained, never repaired. PPG PP is not ECG RR.
+    Shared by detection, optical measurements, and diagnostic waveform plots.
+    The default CCF band is 0.5-8 Hz; respiration supplies 0.08-8 Hz.
     """
     if not isinstance(ppg, pd.Series) or not isinstance(ppg.index, pd.DatetimeIndex):
         raise ValueError("PPG needs a datetime-indexed Series")
@@ -118,9 +113,11 @@ def extract_beats(ppg, *, fs=55, config=CCFConfig(), polarity=-1,
     values = ppg.to_numpy(dtype=float)
     if (len(values) < fs * 10 or not np.isfinite(values).all() or np.ptp(values) == 0
             or not np.isfinite(fs) or fs <= 20 or polarity not in (-1, 1)
-            or not np.isfinite(max_raw_gap_s) or max_raw_gap_s <= 0
-            or not np.isfinite(edge_guard_s) or edge_guard_s < 0):
+            or not np.isfinite(max_raw_gap_s) or max_raw_gap_s <= 0):
         raise ValueError("Need >=10 s finite, nonconstant PPG and valid extraction settings")
+    band = np.asarray(ppg_band_hz, dtype=float)
+    if band.shape != (2,) or not np.isfinite(band).all() or not 0 < band[0] < band[1] < fs / 2:
+        raise ValueError("PPG filter band must lie strictly below waveform Nyquist")
     elapsed = (index - index[0]).total_seconds().to_numpy()
     gaps = np.diff(elapsed)
     if gaps.max() > max_raw_gap_s:
@@ -128,11 +125,41 @@ def extract_beats(ppg, *, fs=55, config=CCFConfig(), polarity=-1,
     t = np.arange(int(np.floor(elapsed[-1] * fs)) + 1) / fs
     grid = index[0] + pd.to_timedelta(t, unit="s")
     regular = np.interp(t, elapsed, values)
-    sos = butter(3, [.5, 8], btype="bandpass", fs=fs, output="sos")
+    sos = butter(3, band, btype="bandpass", fs=fs, output="sos")
     filtered = pd.Series(polarity * sosfiltfilt(sos, regular), index=grid, name="ppg_filtered")
-    peaks, feet = get_peak_onset(filtered.to_numpy(), fs)
+    quality = {"ppg_samples": len(ppg), "ppg_observed_median_hz": 1 / np.median(gaps),
+               "ppg_max_gap_s": gaps.max(), "regularization_hz": fs,
+               "ppg_band_hz": band.tolist(), "ppg_filter_order": 3,
+               "ppg_filter_phase": "SOS forward/backward, zero phase", "polarity": polarity}
+    return filtered, quality
+
+
+def extract_beats(ppg, *, fs=55, config=CCFConfig(), polarity=-1,
+                  max_raw_gap_s=.1, edge_guard_s=5, ppg_band_hz=(.5, 8)):
+    """Run the notebook's get_peak_onset on the chosen filtered PPG waveform.
+
+    Detection and optical measurements share this exact regularized waveform.
+    The default CCF band is 0.5-8 Hz; respiration uses 0.08-8 Hz. PP is onset to
+    onset at its interval midpoint; PWA is peak minus foot at that paired peak.
+    Interval classifier flags are retained, never repaired. PPG PP is not ECG RR.
+    """
+    if not np.isfinite(edge_guard_s) or edge_guard_s < 0:
+        raise ValueError("Waveform edge guard must be finite and nonnegative")
+    filtered, quality = prepare_ppg(ppg, fs=fs, ppg_band_hz=ppg_band_hz,
+                                    polarity=polarity, max_raw_gap_s=max_raw_gap_s)
+    grid = filtered.index
+    try:
+        peaks, feet = get_peak_onset(filtered.to_numpy(), fs)
+    except (ValueError, IndexError, ZeroDivisionError) as error:
+        raise ValueError(f"Notebook pulse detector failed: {error}") from error
+    peaks, feet = np.asarray(peaks, dtype=int), np.asarray(feet, dtype=int)
     if len(peaks) < 3:
         raise ValueError("Too few paired pulses; inspect channel, polarity and waveform")
+    if (peaks.ndim != 1 or feet.ndim != 1 or len(peaks) != len(feet)
+            or (peaks < 0).any() or (feet < 0).any()
+            or (peaks >= len(grid)).any() or (feet >= len(grid)).any()
+            or (np.diff(peaks) <= 0).any() or (np.diff(feet) <= 0).any()):
+        raise ValueError("Notebook detector returned invalid paired sample indices")
     # PP for pulse i spans foot[i-1] to foot[i]; PWA belongs to pulse i.
     pp = np.diff(grid[feet].asi8) / 1e9
     midpoint = grid[feet[:-1]] + (grid[feet[1:]] - grid[feet[:-1]]) / 2
@@ -152,13 +179,12 @@ def extract_beats(ppg, *, fs=55, config=CCFConfig(), polarity=-1,
         "pp_s": pp, "hr_bpm": 60 / pp, "pwa": amplitude[1:],
         "artifact": artifact, "valid": valid & edge,
     })
-    quality = {"ppg_samples": len(ppg), "ppg_observed_median_hz": 1 / np.median(gaps),
-               "ppg_max_gap_s": gaps.max(), "regularization_hz": fs,
-               "paired_pulses": len(peaks), "beat_rows": len(beats),
+    quality.update({"paired_pulses": len(peaks), "beat_rows": len(beats),
                "bad_beat_rows": int((~beats.valid).sum()), "polarity": polarity,
+               "detector_implementation": "respiration notebook get_peak_onset",
                "edge_guard_s": edge_guard_s,
                "pwa_peak_minus_foot_median_s": float(np.median((peaks - feet) / fs)),
-               "hr_pp_time_assignment": "onset interval midpoint; PWA at paired peak"}
+               "hr_pp_time_assignment": "onset interval midpoint; PWA at paired peak"})
     return beats, filtered, quality
 
 

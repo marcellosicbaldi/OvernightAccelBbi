@@ -12,7 +12,7 @@ from scipy.signal import butter, detrend, periodogram, sosfiltfilt
 
 from analysis_windows import validate_intervals
 from interburst_hrv import burst_free_segments
-from polar_ccf import CCFConfig, extract_beats, sensor_clock_index, union_duration_s
+from polar_ccf import CCFConfig, extract_beats, prepare_ppg, sensor_clock_index, union_duration_s
 
 
 METHODS = ("RIIV", "RIAV", "RIFV")
@@ -177,35 +177,26 @@ def derive_features(waveform, beats):
     return result
 
 
-def prepare_measurement_ppg(ppg, config=RespirationConfig(), grid=None):
-    """Regularize and apply the measurement-only 0.08-8 Hz zero-phase bandpass.
-
-    Reused for feature extraction and the diagnostic PPG plot. Passing the
-    detection grid keeps the two waveform branches exactly time-aligned.
-    """
-    source_time = (ppg.index - ppg.index[0]).total_seconds().to_numpy()
-    if grid is None:
-        count = int(np.floor(source_time[-1] * config.ppg_fs)) + 1
-        grid = ppg.index[0] + pd.to_timedelta(np.arange(count) / config.ppg_fs, unit="s")
-    grid_time = (grid - ppg.index[0]).total_seconds().to_numpy()
-    raw = config.polarity * np.interp(grid_time, source_time, ppg.to_numpy(dtype=float))
-    sos = butter(3, [config.raw_highpass_hz, config.raw_lowpass_hz],
-                 btype="bandpass", fs=config.ppg_fs, output="sos")
-    return pd.Series(sosfiltfilt(sos, raw), index=grid, name="measurement_ppg")
+def prepare_measurement_ppg(ppg, config=RespirationConfig()):
+    """The same 0.08-8 Hz zero-phase PPG used for detection and measurements."""
+    waveform, _ = prepare_ppg(
+        ppg, fs=config.ppg_fs, ppg_band_hz=(config.raw_highpass_hz, config.raw_lowpass_hz),
+        polarity=config.polarity, max_raw_gap_s=config.max_raw_gap_s)
+    return waveform.rename("measurement_ppg")
 
 
 def extract_period_features(ppg, config=RespirationConfig()):
-    """Detect pulses separately; measure RIIV/RIAV on 0.08-8 Hz zero-phase PPG.
+    """Detect and measure on the same 0.08-8 Hz zero-phase PPG.
 
-    The measurement branch uses a third-order Butterworth bandpass applied
-    forward/backward in SOS form. It removes DC and slow drift while retaining
-    the respiratory band. Detection still uses its existing 0.5-8 Hz waveform.
+    Call the notebook's get_peak_onset through the shared extraction pipeline.
+    RIIV samples this waveform at the returned feet; RIAV and RIFV use the same
+    paired detections. No additional fiducial refinement or second PPG filter.
     """
     beat_config = CCFConfig(pp_min_s=.3, pp_max_s=2)
-    beats, pulse_waveform, quality = extract_beats(
+    beats, measured, quality = extract_beats(
         ppg, fs=config.ppg_fs, config=beat_config, polarity=config.polarity,
-        max_raw_gap_s=config.max_raw_gap_s, edge_guard_s=config.pulse_edge_guard_s)
-    measured = prepare_measurement_ppg(ppg, config, grid=pulse_waveform.index)
+        max_raw_gap_s=config.max_raw_gap_s, edge_guard_s=config.pulse_edge_guard_s,
+        ppg_band_hz=(config.raw_highpass_hz, config.raw_lowpass_hz))
     return derive_features(measured, beats), quality
 
 
