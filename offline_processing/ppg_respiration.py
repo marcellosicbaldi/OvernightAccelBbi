@@ -17,8 +17,8 @@ from rrest_count_orig import count_orig
 
 
 METHODS = ("RIIV", "RIAV", "RIFV")
-LABELS = {"RIIV": "Pulse-foot intensity", "RIAV": "Pulse amplitude", "RIFV": "Pulse period / RSA proxy"}
-TIME_COLUMNS = {"RIIV": "foot_time", "RIAV": "pwa_time", "RIFV": "pp_time"}
+LABELS = {"RIIV": "Pulse-centre intensity / XB1", "RIAV": "Pulse amplitude", "RIFV": "Pulse period / RSA proxy"}
+TIME_COLUMNS = {"RIIV": "riiv_time", "RIAV": "pwa_time", "RIFV": "pp_time"}
 COLORS = {"RIIV": "tab:blue", "RIAV": "tab:orange", "RIFV": "tab:green"}
 ESTIMATORS = ("fft", "count_orig")
 
@@ -166,9 +166,12 @@ def _windows(start, end, config):
 def derive_features(waveform, beats):
     """Sample the measurement-filtered PPG at shared detected fiducials.
 
-    BW: the intensity at each foot, timestamped at that foot. AM: peak minus
-    preceding foot, timestamped at the peak. FM: PP in seconds at its midpoint,
-    reusing the existing pipeline's interval convention (not ECG RR).
+    BW: RRest XB1, (foot + peak) / 2 divided by the mean valid pulse amplitude
+    in this quiet period, timestamped halfway between the paired foot and peak.
+    The unnormalized centre is retained as raw_baseline for optical-unit plots.
+    AM: peak minus preceding foot, timestamped at the peak. FM: PP in seconds
+    at its midpoint, reusing the pipeline's interval convention (not ECG RR).
+    Reference: RRest v2.0 FMe.m, calc_bw (Charlton et al., 2016).
     """
     if not isinstance(waveform, pd.Series) or not isinstance(waveform.index, pd.DatetimeIndex):
         raise ValueError("Waveform needs a datetime-indexed Series")
@@ -193,11 +196,16 @@ def derive_features(waveform, beats):
     for name, time_column in (("raw_peak", "pwa_time"), ("raw_foot", "foot_time")):
         t = (pd.DatetimeIndex(result[time_column]) - origin).total_seconds()
         result[name] = np.interp(t, seconds, waveform.to_numpy())
-    result["RIIV"] = result.raw_foot
+    result["raw_baseline"] = (result.raw_foot + result.raw_peak) / 2
+    result["riiv_time"] = result.foot_time + (result.pwa_time - result.foot_time) / 2
     result["RIAV"] = result.raw_peak - result.raw_foot
     result["RIFV"] = result.pp_s
-    result["valid"] = (result.valid & np.isfinite(result[list(METHODS)]).all(axis=1)
+    result["valid"] = (result.valid & np.isfinite(result[["raw_baseline", "RIAV", "RIFV"]]).all(axis=1)
                        & (result.RIAV > 0) & (result.RIFV > 0))
+    # Match XB1's amplitude normalization using our existing valid-beat support.
+    # No valid pulses yields NaN RIIV and no eligible respiratory run.
+    mean_amplitude = result.loc[result.valid, "RIAV"].mean()
+    result["RIIV"] = result.raw_baseline / mean_amplitude
     return result
 
 
@@ -213,8 +221,9 @@ def extract_period_features(ppg, config=RespirationConfig()):
     """Detect and measure on the same 0.08-8 Hz zero-phase PPG.
 
     Call the notebook's get_peak_onset through the shared extraction pipeline.
-    RIIV samples this waveform at the returned feet; RIAV and RIFV use the same
-    paired detections. No additional fiducial refinement or second PPG filter.
+    RIIV uses the mean intensity at each returned foot/peak pair (RRest XB1);
+    RIAV and RIFV use the same paired detections. No additional fiducial
+    refinement or second PPG filter.
     """
     beat_config = CCFConfig(pp_min_s=.3, pp_max_s=2)
     beats, measured, quality = extract_beats(

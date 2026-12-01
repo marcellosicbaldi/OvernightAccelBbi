@@ -49,8 +49,9 @@ def features(duration=1400):
                          "pp_end": START + pd.to_timedelta(ends, unit="s"),
                          "foot_time": START + pd.to_timedelta(ends, unit="s"),
                          "pwa_time": START + pd.to_timedelta(peak_t, unit="s"),
+                         "riiv_time": START + pd.to_timedelta((ends + peak_t) / 2, unit="s"),
                          "pp_s": pp, "hr_bpm": 60 / pp, "valid": True, "artifact": False,
-                         "RIIV": 1000 + 10 * np.sin(2 * np.pi * .2 * ends),
+                         "RIIV": .2 * np.sin(2 * np.pi * .2 * (ends + peak_t) / 2),
                          "RIAV": 50 + 5 * np.cos(2 * np.pi * .2 * peak_t), "RIFV": pp})
 
 
@@ -134,28 +135,60 @@ class FeatureTests(unittest.TestCase):
     def test_baseline_amplitude_and_pp_are_separate_quantities(self):
         raw, table = self.fixture()
         result = derive_features(raw, table)
-        np.testing.assert_allclose(result.RIIV, 990)
-        pd.testing.assert_series_equal(result.RIIV, result.raw_foot, check_names=False)
-        self.assertEqual(TIME_COLUMNS["RIIV"], "foot_time")
+        np.testing.assert_allclose(result.raw_foot, 990)
+        np.testing.assert_allclose(result.raw_peak, 1010)
+        np.testing.assert_allclose(result.raw_baseline, 1000)
+        np.testing.assert_allclose(result.RIIV, 50)
+        self.assertEqual(TIME_COLUMNS["RIIV"], "riiv_time")
+        pd.testing.assert_series_equal(result.riiv_time, table.foot_time + pd.Timedelta(seconds=.25),
+                                       check_names=False)
         np.testing.assert_allclose(result.RIAV, 20)
         np.testing.assert_allclose(result.RIFV, 1)
         self.assertTrue(result.valid.all())
         pd.testing.assert_series_equal(result.pwa_time, table.pwa_time)
         pd.testing.assert_series_equal(result.pp_time, table.pp_time)
 
-    def test_peak_changes_affect_riav_but_not_foot_riiv(self):
+    def test_peak_changes_affect_both_xb1_riiv_and_riav(self):
         raw, table = self.fixture()
         original = derive_features(raw, table)
         changed = raw.copy()
         changed.loc[table.pwa_time] += 20
         updated = derive_features(changed, table)
-        np.testing.assert_allclose(updated.RIIV, original.RIIV)
+        np.testing.assert_allclose(updated.raw_foot, original.raw_foot)
+        np.testing.assert_allclose(updated.raw_baseline - original.raw_baseline, 10)
+        np.testing.assert_allclose(updated.RIIV, 1010 / 40)
         np.testing.assert_allclose(updated.RIAV - original.RIAV, 20)
+
+    def test_xb1_normalization_ignores_invalid_pulses_and_is_scale_invariant(self):
+        raw, table = self.fixture()
+        table.loc[table.index[-1], "valid"] = False
+        raw.loc[table.pwa_time.iloc[-1]] += 2000
+        result = derive_features(raw, table)
+        np.testing.assert_allclose(result.loc[result.valid, "RIIV"], 50)
+        scaled = derive_features(raw * 3, table)
+        np.testing.assert_allclose(scaled.RIIV, result.RIIV)
+
+    def test_no_valid_pulses_cannot_produce_normalized_xb1_support(self):
+        raw, table = self.fixture()
+        table["valid"] = False
+        for beats in (table, table.iloc[:0]):
+            result = derive_features(raw, beats)
+            self.assertFalse(result.valid.any())
+            self.assertTrue(result.RIIV.isna().all())
+            self.assertFalse(list(respiratory_runs(result)))
+
+    def test_resampling_uses_xb1_midpoint_clock(self):
+        table = features(140)
+        table["RIIV"] = (table.riiv_time - START).dt.total_seconds() / 20
+        raw_run, _ = next(respiratory_runs(table))
+        np.testing.assert_allclose(raw_run.RIIV, (raw_run.index - START).total_seconds() / 20,
+                                   atol=1e-8)
 
     def test_provided_waveform_offset_survives_feature_math_but_cancels_from_riav(self):
         raw, table = self.fixture()
         a, b = derive_features(raw, table), derive_features(raw + 10000, table)
-        np.testing.assert_allclose(b.RIIV - a.RIIV, 10000)
+        np.testing.assert_allclose(b.raw_baseline - a.raw_baseline, 10000)
+        np.testing.assert_allclose(b.RIIV - a.RIIV, 10000 / 20)
         np.testing.assert_allclose(b.RIAV, a.RIAV)
         np.testing.assert_allclose(b.RIFV, a.RIFV)
 
@@ -176,7 +209,7 @@ class FeatureTests(unittest.TestCase):
         # as repeating long/short artifacts. Do not relax QC to force recovery.
         table, quality = extract_period_features(ppg_signal(frequency=.17))
         self.assertGreater(len(table), 300)
-        self.assertAlmostEqual(table.loc[table.valid, "RIIV"].mean(), -50, delta=10)
+        self.assertAlmostEqual(table.loc[table.valid, "raw_baseline"].mean(), 0, delta=5)
         runs = list(respiratory_runs(table))
         self.assertTrue(runs)
         longest = max(runs, key=lambda run: len(run[0]))[1].iloc[:240]
@@ -185,7 +218,7 @@ class FeatureTests(unittest.TestCase):
             metrics, _ = rate_spectrum(longest[method])
             self.assertAlmostEqual(metrics["candidate_rate_bpm"], 10.2, delta=1)
 
-    def test_detector_receives_measurement_ppg_and_riiv_uses_returned_feet(self):
+    def test_detector_receives_measurement_ppg_and_xb1_uses_returned_pairs(self):
         raw = ppg_signal(90, frequency=.17)
         measured = prepare_measurement_ppg(raw)
         with patch("polar_ccf.get_peak_onset", wraps=get_peak_onset) as detect:
@@ -196,7 +229,15 @@ class FeatureTests(unittest.TestCase):
         peaks, feet = get_peak_onset(measured.to_numpy(), 55)
         pd.testing.assert_index_equal(pd.DatetimeIndex(table.foot_time), measured.index[np.asarray(feet)[1:]],
                                       check_names=False)
-        np.testing.assert_allclose(table.RIIV, measured.iloc[np.asarray(feet)[1:]])
+        feet_values = measured.iloc[np.asarray(feet)[1:]].to_numpy()
+        peak_values = measured.iloc[peaks[1:]].to_numpy()
+        centres = (feet_values + peak_values) / 2
+        amplitude_scale = (peak_values - feet_values)[table.valid].mean()
+        np.testing.assert_allclose(table.raw_baseline, centres)
+        np.testing.assert_allclose(table.RIIV, centres / amplitude_scale)
+        pd.testing.assert_series_equal(table.riiv_time,
+                                       table.foot_time + (table.pwa_time - table.foot_time) / 2,
+                                       check_names=False)
         np.testing.assert_allclose(table.RIAV, measured.iloc[peaks[1:]].to_numpy()
                                    - measured.iloc[np.asarray(feet)[1:]].to_numpy())
         np.testing.assert_allclose(table.RIFV, np.diff(measured.index[np.asarray(feet)].asi8) / 1e9)
@@ -205,7 +246,7 @@ class FeatureTests(unittest.TestCase):
         raw = ppg_signal(180)
         original, _ = extract_period_features(raw)
         shifted, _ = extract_period_features(raw + 10000)
-        for name in ("foot_time", "pwa_time", "pp_time", "RIFV"):
+        for name in ("foot_time", "pwa_time", "riiv_time", "pp_time", "RIFV"):
             pd.testing.assert_series_equal(original[name], shifted[name])
         np.testing.assert_allclose(original.RIIV, shifted.RIIV, atol=1e-6)
         np.testing.assert_allclose(original.RIAV, shifted.RIAV, atol=1e-6)
@@ -217,12 +258,14 @@ class FeatureTests(unittest.TestCase):
                           + 30 * np.sin(2 * np.pi * .2 * t) + 50 * np.sin(phase)),
                         index=START + pd.to_timedelta(t, unit="s"))
         table, _ = extract_period_features(raw)
-        seconds = (table.foot_time - START).dt.total_seconds().to_numpy()
+        seconds = (table.riiv_time - START).dt.total_seconds().to_numpy()
         middle = (seconds >= 60) & (seconds < 360) & table.valid.to_numpy()
         x = seconds[middle]
         design = np.column_stack([np.ones(len(x)), np.sin(2*np.pi*.02*x), np.cos(2*np.pi*.02*x),
                                    np.sin(2*np.pi*.2*x), np.cos(2*np.pi*.2*x)])
-        coefficients = np.linalg.lstsq(design, table.RIIV.to_numpy()[middle], rcond=None)[0]
+        # Express normalized XB1 in optical units to compare with input modulation.
+        centres = table.RIIV.to_numpy() * table.loc[table.valid, "RIAV"].mean()
+        coefficients = np.linalg.lstsq(design, centres[middle], rcond=None)[0]
         self.assertLess(np.linalg.norm(coefficients[1:3]), 1.)
         self.assertAlmostEqual(np.linalg.norm(coefficients[3:5]), 30., delta=3.)
 

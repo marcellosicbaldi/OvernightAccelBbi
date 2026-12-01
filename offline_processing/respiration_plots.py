@@ -103,7 +103,8 @@ def plot_example(raw_ppg, result, selected=None):
     for value, time, marker in (("raw_peak", "pwa_time", "^"), ("raw_foot", "foot_time", "v")):
         axes[0].scatter((points[time] - row.start).dt.total_seconds(), points[value], marker=marker, s=20,
                          label="Measured " + value.removeprefix("raw_"))
-    axes[0].plot((points.foot_time - row.start).dt.total_seconds(), points.RIIV, "o-", ms=2, label="RIIV feet")
+    axes[0].plot((points.riiv_time - row.start).dt.total_seconds(), points.raw_baseline,
+                 "o-", ms=2, label="RIIV XB1 centres (before normalization)")
     axes[0].set(title=f"Window {row.window_id}, quiet period {row.quiet_period_id}: {row.start:%Y-%m-%d %H:%M:%S} — measurement PPG, {preview_s:g} s detail",
                 ylabel="Filtered PPG (optical units)", xlabel="Seconds from window start")
     axes[0].legend(ncol=4, fontsize=9)
@@ -134,7 +135,7 @@ def plot_example(raw_ppg, result, selected=None):
                          color=COLORS[method], label=label)
             if np.isfinite(metrics.candidate_rate_bpm):
                 axes[3].axhline(metrics.candidate_rate_bpm, ls="--", lw=.7, color=COLORS[method])
-    axes[1].set(title="Pulse-foot intensity (RIIV), pulse amplitude (RIAV), and pulse period (RIFV); separately standardized",
+    axes[1].set(title="Pulse-centre intensity (RIIV / XB1), pulse amplitude (RIAV), and pulse period (RIFV); separately standardized",
                 ylabel="Unfiltered (z)", xlabel="Seconds within window")
     low, high = np.asarray(result["config"]["respiratory_band_hz"]) * 60
     axes[2].set(title=f"{low:g}–{high:g} breaths/min bandpass, zero phase; these filtered signals feed {estimator}",

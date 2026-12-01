@@ -190,7 +190,7 @@ python -m jupyterlab
   `offline_processing/outputs/polar_quiet_ccf/`. PWA is not blood pressure and
   PPG pulse period is not ECG RR; overlapping windows are not independent.
 - Use [respiration.ipynb](offline_processing/respiration.ipynb) to compare
-  pulse-foot intensity variation (RIIV), pulse amplitude modulation (RIAV), and pulse-period
+  pulse-centre intensity variation (RIIV / RRest XB1), pulse amplitude modulation (RIAV), and pulse-period
   variation (RIFV) as PPG-derived respiratory signals. It uses the HRV quiet
   policy (bursts ≥2 s, +1 s guard) with complete, non-overlapping 30- or 60-second
   windows. `analyze_respiration(..., estimator="fft", window_s=60)` keeps the
@@ -200,6 +200,10 @@ python -m jupyterlab
   third-order Butterworth applied forward/backward for zero phase. The shared
   `get_peak_onset` and its helpers match the local notebook implementation;
   respiration detects and measures pulses on this same 0.08–8 Hz waveform.
+  RIIV is the mean of each foot and subsequent peak, normalized by the mean
+  amplitude of valid pulses within that quiet period, at the foot–peak time
+  midpoint. Beat exports retain `raw_baseline` in optical units and `riiv_time`;
+  saved RIIV values are dimensionless.
   Respiratory-signal filtering
   and FFT peak search use 9–25 breaths/min. Count-orig rates outside the band are
   flagged, with detected extrema and accepted cycles saved for inspection.
