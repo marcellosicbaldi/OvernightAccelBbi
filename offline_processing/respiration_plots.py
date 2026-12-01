@@ -77,7 +77,7 @@ def plot_recording(detection, result, raw_ppg, fusion=None):
     if axes[1].lines:
         axes[1].legend(ncol=3, loc="upper right")
     axes[2].set(ylabel="Fused breaths/min", xlabel="Polar sensor clock (declared UTC)",
-                title="Final respiratory rate: closest agreeing pair, then three-method mean")
+                title="Final respiratory rate: three-method agreement, RIAV/RIFV pair, then sample SD")
     if not fusion.included.any():
         axes[2].text(.5, .5, "No windows passed fusion", ha="center", transform=axes[2].transAxes)
     fig.tight_layout()

@@ -23,44 +23,53 @@ def result_with_rates(values, included=None):
 
 
 class FusionTests(unittest.TestCase):
-    def test_close_pair_overrides_large_three_method_disagreement(self):
-        row = fuse_respiration(result_with_rates([12., 12.25, 24.])).iloc[0]
+    def test_riav_rifv_pair_overrides_large_three_method_disagreement(self):
+        row = fuse_respiration(result_with_rates([24., 12., 12.25])).iloc[0]
         self.assertTrue(row.included)
         self.assertEqual(row.rate_bpm, 12.125)
-        self.assertEqual(row.selected_methods, "RIIV;RIAV")
-        self.assertEqual(row.fusion_rule, "closest_pair")
+        self.assertEqual(row.selected_methods, "RIAV;RIFV")
+        self.assertEqual(row.fusion_rule, "riav_rifv_pair")
         self.assertGreater(row.std_bpm, 3)
 
-    def test_each_of_the_three_pairs_can_supply_the_estimate(self):
-        for values, expected in (([12., 12.25, 24.], "RIIV;RIAV"),
-                                 ([12., 24., 12.25], "RIIV;RIFV"),
-                                 ([24., 12., 12.25], "RIAV;RIFV")):
+    def test_other_two_pairs_cannot_rescue_three_method_disagreement(self):
+        for values in ([12., 12.25, 24.], [12., 24., 12.25]):
             with self.subTest(values=values):
                 row = fuse_respiration(result_with_rates(values)).iloc[0]
-                self.assertEqual(row.selected_methods, expected)
-                self.assertEqual(row.rate_bpm, 12.125)
+                self.assertFalse(row.included)
+                self.assertTrue(np.isnan(row.rate_bpm))
+                self.assertEqual(row.exclusion_reason, "method_disagreement")
 
-    def test_closest_pair_wins_when_multiple_pairs_qualify(self):
+    def test_all_three_agreement_has_priority_over_pair_agreement(self):
         row = fuse_respiration(result_with_rates([12., 12.375, 12.5])).iloc[0]
-        self.assertEqual(row.selected_methods, "RIAV;RIFV")
-        self.assertEqual(row.rate_bpm, 12.4375)
+        self.assertEqual(row.selected_methods, "RIIV;RIAV;RIFV")
+        self.assertEqual(row.fusion_rule, "three_method_agreement")
+        self.assertAlmostEqual(row.rate_bpm, (12 + 12.375 + 12.5) / 3)
 
-    def test_exact_pair_ties_use_fixed_method_order(self):
-        result = result_with_rates([12., 12.25, 12.5])
+    def test_one_breath_spread_is_inclusive_and_method_order_independent(self):
+        result = result_with_rates([12., 12.5, 13.])
         result["windows"] = result["windows"].iloc[::-1]
         row = fuse_respiration(result).iloc[0]
-        self.assertEqual(row.selected_methods, "RIIV;RIAV")
+        self.assertEqual(row.selected_methods, "RIIV;RIAV;RIFV")
+        self.assertEqual(row.three_method_spread_bpm, 1.)
+        self.assertEqual(row.rate_bpm, 12.5)
+        # A spread just above 1 must proceed to the RIAV/RIFV rule.
+        above = fuse_respiration(result_with_rates([11.99, 12.5, 13.])).iloc[0]
+        self.assertEqual(above.fusion_rule, "riav_rifv_pair")
+        self.assertEqual(above.rate_bpm, 12.75)
+        # Decimal subtraction at an inclusive boundary must not reject equality.
+        decimal = fuse_respiration(result_with_rates([15.6, 16.1, 16.6]),
+                                   pair_threshold_bpm=0, std_threshold_bpm=0).iloc[0]
+        self.assertEqual(decimal.fusion_rule, "three_method_agreement")
 
-    def test_pair_threshold_is_strict_and_fallback_uses_three_method_mean(self):
-        row = fuse_respiration(result_with_rates([12., 12.5, 15.])).iloc[0]
+    def test_riav_rifv_pair_threshold_is_inclusive(self):
+        row = fuse_respiration(result_with_rates([24., 12., 12.5])).iloc[0]
         self.assertTrue(row.included)
         self.assertEqual(row.pair_difference_bpm, .5)
-        self.assertEqual(row.fusion_rule, "three_method_mean")
-        self.assertAlmostEqual(row.rate_bpm, (12 + 12.5 + 15) / 3)
-        below = fuse_respiration(result_with_rates([12., 12.499, 24.])).iloc[0]
-        self.assertEqual(below.fusion_rule, "closest_pair")
-        # A mathematical 0.5 difference must not pass through subtraction roundoff.
-        boundary = fuse_respiration(result_with_rates([15.9, 16.4, 24.])).iloc[0]
+        self.assertEqual(row.fusion_rule, "riav_rifv_pair")
+        self.assertEqual(row.rate_bpm, 12.25)
+        decimal = fuse_respiration(result_with_rates([24., 15.6, 16.1])).iloc[0]
+        self.assertEqual(decimal.fusion_rule, "riav_rifv_pair")
+        boundary = fuse_respiration(result_with_rates([24., 12., 12.5001])).iloc[0]
         self.assertFalse(boundary.included)
         self.assertEqual(boundary.exclusion_reason, "method_disagreement")
 
@@ -69,6 +78,13 @@ class FusionTests(unittest.TestCase):
         self.assertEqual(row.std_bpm, 3.)
         self.assertTrue(row.included)
         self.assertEqual(row.rate_bpm, 12.)
+        self.assertEqual(row.fusion_rule, "three_method_std")
+
+    def test_close_riiv_pair_can_only_contribute_through_three_method_sd(self):
+        row = fuse_respiration(result_with_rates([12., 12.25, 15.])).iloc[0]
+        self.assertEqual(row.fusion_rule, "three_method_std")
+        self.assertEqual(row.selected_methods, "RIIV;RIAV;RIFV")
+        self.assertAlmostEqual(row.rate_bpm, (12 + 12.25 + 15) / 3)
 
     def test_sample_sd_not_population_sd_controls_rejection(self):
         values = [9., 12., 16.]
@@ -79,46 +95,63 @@ class FusionTests(unittest.TestCase):
         self.assertTrue(np.isnan(row.rate_bpm))
         self.assertEqual(row.exclusion_reason, "method_disagreement")
 
-    def test_missing_or_nonfinite_third_rate_still_allows_close_pair(self):
-        for third in (np.nan, np.inf, -np.inf):
-            with self.subTest(third=third):
-                row = fuse_respiration(result_with_rates([12., 12.25, third])).iloc[0]
+    def test_missing_or_nonfinite_riiv_still_allows_riav_rifv_pair(self):
+        for riiv in (np.nan, np.inf, -np.inf):
+            with self.subTest(riiv=riiv):
+                row = fuse_respiration(result_with_rates([riiv, 12., 12.25])).iloc[0]
                 self.assertEqual(row.n_available, 2)
                 self.assertEqual(row.rate_bpm, 12.125)
                 self.assertTrue(np.isnan(row.std_bpm))
-        missing_row = result_with_rates([12., 12.25, np.nan])
-        missing_row["windows"] = missing_row["windows"].iloc[:2]
+                self.assertTrue(np.isnan(row.three_method_spread_bpm))
+        missing_row = result_with_rates([np.nan, 12., 12.25])
+        missing_row["windows"] = missing_row["windows"].iloc[1:]
         self.assertEqual(fuse_respiration(missing_row).iloc[0].rate_bpm, 12.125)
 
+    def test_missing_riav_or_rifv_prevents_other_pair_fusion(self):
+        for values in ([12., 12.25, np.nan], [12., np.nan, 12.25]):
+            with self.subTest(values=values):
+                row = fuse_respiration(result_with_rates(values)).iloc[0]
+                self.assertFalse(row.included)
+                self.assertTrue(np.isnan(row.rate_bpm))
+
+    def test_qc_rejected_riiv_does_not_block_riav_rifv_agreement(self):
+        row = fuse_respiration(result_with_rates([24., 12., 12.25], [False, True, True])).iloc[0]
+        self.assertEqual(row.fusion_rule, "riav_rifv_pair")
+        self.assertEqual(row.rate_bpm, 12.125)
+        self.assertTrue(np.isnan(row.RIIV_rate_bpm))
+
     def test_qc_rejected_method_cannot_rescue_a_window(self):
-        result = result_with_rates([12., 12.25, 24.], [True, False, True])
-        result["windows"]["candidate_rate_bpm"] = [12., 12.25, 24.]
+        result = result_with_rates([24., 12., 12.25], [True, False, True])
+        result["windows"]["candidate_rate_bpm"] = [24., 12., 12.25]
         row = fuse_respiration(result).iloc[0]
         self.assertFalse(row.included)
         self.assertTrue(np.isnan(row.RIAV_rate_bpm))
-        self.assertEqual(row.exclusion_reason, "no_agreeing_pair_and_missing_estimate")
+        self.assertEqual(row.exclusion_reason, "no_riav_rifv_agreement_and_missing_estimate")
 
     def test_missing_values_do_not_enable_a_two_method_sd_fallback(self):
-        for values in ([12., 12.5, np.nan], [12., np.nan, np.nan], [np.nan] * 3):
+        for values in ([np.nan, 12., 12.5001], [12., np.nan, np.nan], [np.nan] * 3):
             with self.subTest(values=values):
                 row = fuse_respiration(result_with_rates(values)).iloc[0]
                 self.assertFalse(row.included)
                 self.assertTrue(np.isnan(row.rate_bpm))
 
     def test_custom_thresholds_are_recorded(self):
-        fused = fuse_respiration(result_with_rates([12., 12.75, 24.]), pair_threshold_bpm=1,
-                                 std_threshold_bpm=2)
+        fused = fuse_respiration(result_with_rates([24., 12., 12.75]), spread_threshold_bpm=.75,
+                                 pair_threshold_bpm=1, std_threshold_bpm=2)
         self.assertEqual(fused.iloc[0].rate_bpm, 12.375)
         self.assertEqual(fused.attrs["pair_threshold_bpm"], 1)
         self.assertEqual(fused.attrs["std_threshold_bpm"], 2)
-        for options in ({"pair_threshold_bpm": 0}, {"pair_threshold_bpm": np.nan},
+        self.assertEqual(fused.attrs["spread_threshold_bpm"], .75)
+        self.assertEqual(fused.attrs["pair_methods"], ["RIAV", "RIFV"])
+        for options in ({"pair_threshold_bpm": -1}, {"pair_threshold_bpm": np.nan},
+                        {"spread_threshold_bpm": -1}, {"spread_threshold_bpm": np.inf},
                         {"std_threshold_bpm": -1}, {"std_threshold_bpm": np.inf}):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 fuse_respiration(result_with_rates([12., 13., 14.]), **options)
 
     def test_function_preserves_input_and_does_not_mix_windows(self):
-        result = result_with_rates([12., 12.25, 24.])
-        second = result_with_rates([18., 18.25, 10.])["windows"]
+        result = result_with_rates([24., 12., 12.25])
+        second = result_with_rates([10., 18., 18.25])["windows"]
         second["window_id"], second["quiet_period_id"], second["signal_run_id"] = 1, 3, 5
         second["start"] += pd.Timedelta(seconds=120)
         second["end"] += pd.Timedelta(seconds=120)

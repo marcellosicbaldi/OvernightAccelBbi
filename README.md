@@ -216,11 +216,12 @@ python -m jupyterlab
   `offline_processing/licenses/RRest-GPL-3.0.txt`). It uses our current signal
   preprocessing and does not reproduce the full RRest benchmark.
   `fusion = fuse_respiration(result)` separately combines QC-passing rates:
-  use the closest pair's mean if their difference is strictly <0.5 breaths/min;
+  first average all three if their maximum–minimum spread is ≤1 breath/min;
+  otherwise average RIAV/RIFV only if their difference is ≤0.5 breaths/min;
   otherwise require all three and use their mean if sample SD is ≤3 breaths/min.
-  Other windows remain NaN. A close pair can supply a rate when the third method
-  is unavailable; exact pair ties follow RIIV/RIAV, RIIV/RIFV, RIAV/RIFV order.
-  Both thresholds are configurable keyword arguments. This is a modified
+  Other windows remain NaN. The RIAV/RIFV pair can supply a rate without RIIV;
+  the two other pairs cannot. All three thresholds are configurable keyword
+  arguments. This is a modified
   fusion rule, not RRest's original SmartFusion. The notebook exports
   `fused_window_rates.csv` with contributing methods and decision diagnostics.
   `plot_recording(detection, result, raw_ppg, fusion=fusion)` shows filtered PPG
