@@ -3,7 +3,7 @@
 RIIV = baseline wander, RIAV = pulse amplitude, RIFV = pulse period (RSA proxy).
 These are respiratory surrogates, not reference respiration or validated rates.
 """
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 import numpy as np
 import pandas as pd
@@ -13,16 +13,19 @@ from scipy.signal import butter, detrend, periodogram, sosfiltfilt
 from analysis_windows import validate_intervals
 from interburst_hrv import burst_free_segments
 from polar_ccf import CCFConfig, extract_beats, prepare_ppg, sensor_clock_index, union_duration_s
+from rrest_count_orig import count_orig
 
 
 METHODS = ("RIIV", "RIAV", "RIFV")
 LABELS = {"RIIV": "Pulse-foot intensity", "RIAV": "Pulse amplitude", "RIFV": "Pulse period / RSA proxy"}
 TIME_COLUMNS = {"RIIV": "foot_time", "RIAV": "pwa_time", "RIFV": "pp_time"}
 COLORS = {"RIIV": "tab:blue", "RIAV": "tab:orange", "RIFV": "tab:green"}
+ESTIMATORS = ("fft", "count_orig")
 
 
 @dataclass(frozen=True)
 class RespirationConfig:
+    estimator: str = "fft"
     min_burst_duration_s: float = 2
     post_burst_guard_s: float = 1
     include_recording_edges: bool = True  # Matches gp_hrv's complement helper.
@@ -43,12 +46,14 @@ class RespirationConfig:
     filter_edge_guard_s: float = 10
     max_beat_gap_s: float = 3
     max_bad_fraction: float = .05
-    min_beats: int = 30
+    min_beats: int | None = None  # Automatic: 15 for 30 s, 30 for 60 s; explicit values are fixed.
     peak_half_width_hz: float = .025
     min_peak_power_fraction: float = .2  # Exploratory spectral concentration screen.
     beat_nyquist_safety: float = .9
 
     def __post_init__(self):
+        if self.estimator not in ESTIMATORS:
+            raise ValueError(f"estimator must be one of {ESTIMATORS}")
         positive = (self.min_window_s, self.max_window_s, self.step_s, self.fs, self.ppg_fs,
                     self.raw_highpass_hz, self.raw_lowpass_hz, self.max_raw_gap_s, self.max_beat_gap_s,
                     self.filter_pad_s, self.peak_half_width_hz, self.fft_grid_spacing_bpm)
@@ -60,12 +65,15 @@ class RespirationConfig:
         low, high = self.respiratory_band_hz
         if not (np.isfinite(low) and np.isfinite(high) and 0 < low < high < self.fs / 2):
             raise ValueError("Respiratory band must lie below resampling Nyquist")
-        if (self.min_window_s != self.max_window_s or self.step_s < self.max_window_s
+        if (self.max_window_s not in (30, 60) or isinstance(self.max_window_s, bool)
+                or self.min_window_s != self.max_window_s or self.step_s < self.max_window_s
                 or self.ppg_fs <= 20
                 or not self.raw_highpass_hz < low < high < self.raw_lowpass_hz < self.ppg_fs / 2):
             raise ValueError("Need a fixed window length, no overlap, and valid waveform frequencies")
         for name in ("filter_order", "min_beats"):
             value = getattr(self, name)
+            if name == "min_beats" and value is None:
+                continue
             if not isinstance(value, int) or isinstance(value, bool) or value < (3 if name == "min_beats" else 1):
                 raise ValueError(f"Invalid {name}")
         for name in ("max_bad_fraction", "min_peak_power_fraction"):
@@ -78,6 +86,22 @@ class RespirationConfig:
         for length in (self.min_window_s, self.max_window_s, self.step_s, self.filter_edge_guard_s):
             if not np.isclose(length * self.fs, round(length * self.fs)):
                 raise ValueError("Window and edge lengths must align to the resampling grid")
+
+    @property
+    def required_beats(self):
+        return self.min_beats if self.min_beats is not None else int(np.ceil(self.max_window_s / 2))
+
+
+def configure_respiration(config=RespirationConfig(), *, estimator=None, window_s=None):
+    """Resolve public estimator/window overrides without mutating a configuration."""
+    overrides = {}
+    if estimator is not None:
+        overrides["estimator"] = estimator
+    if window_s is not None:
+        if isinstance(window_s, bool) or window_s not in (30, 60):
+            raise ValueError("window_s must be 30 or 60 seconds")
+        overrides.update(min_window_s=window_s, max_window_s=window_s, step_s=window_s)
+    return replace(config, **overrides)
 
 
 def respiration_quiet_periods(bursts, coverage, config=RespirationConfig()):
@@ -275,6 +299,15 @@ def rate_spectrum(values, config=RespirationConfig()):
     return metrics, pd.DataFrame({"frequency_hz": f, "power": p})
 
 
+def rate_count_orig(values, config=RespirationConfig()):
+    """Count respiratory cycles on a complete filtered 30 s or 60 s window."""
+    values = np.asarray(values, dtype=float)
+    if (values.ndim != 1 or len(values) != round(config.max_window_s * config.fs)
+            or not np.isfinite(values).all()):
+        raise ValueError("Need a complete finite respiratory window")
+    return count_orig(values, config.fs)
+
+
 def _window_support(features, start, end, config):
     """Original beat rows bracketing the actual resampling support of a window."""
     features = features.reset_index(drop=True)
@@ -293,13 +326,20 @@ def _window_support(features, start, end, config):
     return features.iloc[first:last + 1], max_gap
 
 
-def analyze_respiration(ppg, quiet, config=RespirationConfig(), feature_extractor=None):
+def analyze_respiration(ppg, quiet, config=RespirationConfig(), feature_extractor=None,
+                        *, estimator=None, window_s=None):
     """Extract/filter independently in each quiet period and continuous beat run.
 
     Short and rejected periods stay in diagnostics. No period is concatenated,
     and windows never span a motion boundary or long beat gap. Method-specific
     quality flags are retained alongside candidate and quality-screened rates.
+    estimator="fft" or "count_orig" selects frequency or time-domain estimation.
+    window_s=30 or 60 sets both the complete window duration and its step.
+    Omitted overrides inherit config (defaults: FFT, 60 s). Count-orig retains
+    the current PPG features/filters and does not apply SmartFusion. Spectral
+    quality screens apply only to FFT; Count-orig reports extrema and cycles.
     """
+    config = configure_respiration(config, estimator=estimator, window_s=window_s)
     if not isinstance(ppg, pd.Series):
         raise ValueError("PPG must be a Series")
     ppg = ppg.copy()
@@ -311,8 +351,12 @@ def analyze_respiration(ppg, quiet, config=RespirationConfig(), feature_extracto
         raise ValueError("Quiet periods must be sorted nonoverlapping UTC bounds")
     extractor = feature_extractor or extract_period_features
     periods = quiet.copy().reset_index(drop=True)
+    periods["duration_s"] = (periods.end - periods.start).dt.total_seconds()
+    periods["long_enough"] = periods.duration_s >= config.min_window_s
+    periods["geometric_windows"] = [len(_windows(row.start, row.end, config)) for row in periods.itertuples()]
     periods.index.name = "quiet_period_id"
     all_features, run_frames, spectrum_frames, records = [], [], [], []
+    cycle_frames, extrema_frames = [], []
     next_window_id = 0
     for quiet_id, period in periods.iterrows():
         periods.loc[quiet_id, "status"] = "shorter_than_minimum_window"
@@ -351,31 +395,52 @@ def analyze_respiration(ppg, quiet, config=RespirationConfig(), feature_extracto
                 median_pp = float(good.pp_s.median()) if len(good) else np.nan
                 window = filtered_run.loc[(filtered_run.index >= start) & (filtered_run.index < end)]
                 common_reasons = []
-                if len(good) < config.min_beats:
+                if len(good) < config.required_beats:
                     common_reasons.append("too_few_beats")
                 if bad_fraction > config.max_bad_fraction + 1e-12:
                     common_reasons.append("too_many_flagged_beats")
                 for method in METHODS:
                     row = {"window_id": window_id, "quiet_period_id": quiet_id, "signal_run_id": run_id,
-                           "method": method, "start": start, "end": end,
+                           "method": method, "estimator": config.estimator, "start": start, "end": end,
                            "duration_s": (end - start).total_seconds(), "n_grid_samples": len(window),
-                           "n_beats_support": len(support), "n_bad_beats_support": int((~support.valid).sum()),
+                           "n_beats_support": len(support), "min_beats_required": config.required_beats,
+                           "n_bad_beats_support": int((~support.valid).sum()),
                            "bad_fraction": bad_fraction, "max_beat_gap_s": max_gap, "median_pp_s": median_pp,
                            "beat_nyquist_hz_approx": .5 / median_pp,
                            "candidate_rate_bpm": np.nan, "rate_bpm": np.nan,
                            "peak_power_fraction": np.nan, "included": False}
                     reasons = common_reasons.copy()
                     try:
-                        metrics, spectrum = rate_spectrum(window[method], config)
+                        if config.estimator == "fft":
+                            metrics, spectrum = rate_spectrum(window[method], config)
+                            if metrics["peak_power_fraction"] < config.min_peak_power_fraction:
+                                reasons.append("weak_spectral_concentration")
+                            if metrics["peak_at_band_boundary"]:
+                                reasons.append("peak_at_search_boundary")
+                            spectrum["window_id"], spectrum["method"] = window_id, method
+                            spectrum_frames.append(spectrum)
+                        else:
+                            metrics, extrema, cycles = rate_count_orig(window[method], config)
+                            if not np.isfinite(metrics["candidate_rate_bpm"]):
+                                reasons.append("no_valid_cycles")
+                            low, high = np.asarray(config.respiratory_band_hz) * 60
+                            if (np.isfinite(metrics["candidate_rate_bpm"])
+                                    and not low - 1e-12 <= metrics["candidate_rate_bpm"] <= high + 1e-12):
+                                reasons.append("rate_outside_respiratory_band")
+                            if not extrema.empty:
+                                extrema["time"] = start + pd.to_timedelta(extrema["sample"] / config.fs, unit="s")
+                                extrema["window_id"], extrema["quiet_period_id"] = window_id, quiet_id
+                                extrema["method"] = method
+                                extrema_frames.append(extrema)
+                            if not cycles.empty:
+                                for column in ("start", "end", "trough"):
+                                    cycles[column] = start + pd.to_timedelta(cycles[column + "_sample"] / config.fs, unit="s")
+                                cycles["window_id"], cycles["quiet_period_id"] = window_id, quiet_id
+                                cycles["method"] = method
+                                cycle_frames.append(cycles)
                         row.update(metrics)
-                        if metrics["peak_power_fraction"] < config.min_peak_power_fraction:
-                            reasons.append("weak_spectral_concentration")
-                        if metrics["peak_at_band_boundary"]:
-                            reasons.append("peak_at_search_boundary")
-                        if metrics["peak_hz"] >= config.beat_nyquist_safety * row["beat_nyquist_hz_approx"]:
+                        if metrics["candidate_rate_bpm"] / 60 >= config.beat_nyquist_safety * row["beat_nyquist_hz_approx"]:
                             reasons.append("peak_near_or_above_beat_nyquist")
-                        spectrum["window_id"], spectrum["method"] = window_id, method
-                        spectrum_frames.append(spectrum)
                     except ValueError as error:
                         reasons.append(str(error))
                     row["included"] = not reasons
@@ -383,11 +448,13 @@ def analyze_respiration(ppg, quiet, config=RespirationConfig(), feature_extracto
                         row["rate_bpm"] = row["candidate_rate_bpm"]
                     row["exclusion_reason"] = ";".join(reasons)
                     records.append(row)
-    columns = ["window_id", "quiet_period_id", "signal_run_id", "method", "start", "end", "duration_s",
-               "n_grid_samples", "n_beats_support", "n_bad_beats_support", "bad_fraction", "max_beat_gap_s",
+    columns = ["window_id", "quiet_period_id", "signal_run_id", "method", "estimator", "start", "end", "duration_s",
+               "n_grid_samples", "n_beats_support", "min_beats_required", "n_bad_beats_support", "bad_fraction", "max_beat_gap_s",
                "median_pp_s", "beat_nyquist_hz_approx", "candidate_rate_bpm", "rate_bpm", "peak_hz",
                "peak_power_fraction", "peak_at_band_boundary", "modulation_sd", "fft_grid_spacing_bpm",
-               "unpadded_bin_spacing_bpm", "n_fft",
+               "unpadded_bin_spacing_bpm", "n_fft", "n_peaks", "n_troughs", "n_retained_peaks",
+               "n_retained_troughs", "peak_amplitude_threshold", "n_valid_cycles",
+               "mean_cycle_duration_s", "cycle_duration_sd_s",
                "included", "exclusion_reason"]
     windows = pd.DataFrame(records).reindex(columns=columns)
     windows["included"] = windows.included.astype(bool)
@@ -398,12 +465,17 @@ def analyze_respiration(ppg, quiet, config=RespirationConfig(), feature_extracto
                  "quiet_period_id", "signal_run_id"])
     spectra = pd.concat(spectrum_frames, ignore_index=True) if spectrum_frames else pd.DataFrame(
         columns=["frequency_hz", "power", "window_id", "method"])
+    cycles = pd.concat(cycle_frames, ignore_index=True) if cycle_frames else pd.DataFrame(
+        columns=["start_sample", "end_sample", "trough_sample", "duration_s", "start", "end", "trough",
+                 "window_id", "quiet_period_id", "method"])
+    extrema = pd.concat(extrema_frames, ignore_index=True) if extrema_frames else pd.DataFrame(
+        columns=["sample", "value", "kind", "retained", "time", "window_id", "quiet_period_id", "method"])
     period_rates = windows.loc[windows.included].groupby(["quiet_period_id", "method"], as_index=False).agg(
         rate_bpm=("rate_bpm", "median"), n_windows=("window_id", "size"))
     comparison = windows.pivot(index="window_id", columns="method", values="rate_bpm").reindex(columns=METHODS)
     comparison["all_methods_included"] = comparison.notna().all(axis=1)
     return {"periods": periods, "features": pd.concat(all_features, ignore_index=True) if all_features else pd.DataFrame(),
-            "signals": signals, "windows": windows, "spectra": spectra,
+            "signals": signals, "windows": windows, "spectra": spectra, "cycles": cycles, "extrema": extrema,
             "period_rates": period_rates, "comparison": comparison, "methods": METHODS, "config": asdict(config)}
 
 
@@ -413,7 +485,9 @@ def respiration_availability(result):
         windows = result["windows"].loc[result["windows"].method == method]
         included = windows.loc[windows.included]
         period_rates = result["period_rates"].loc[result["period_rates"].method == method]
-        rows.append({"method": method, "candidate_windows": len(windows), "included_windows": len(included),
+        rows.append({"method": method, "estimator": result["config"]["estimator"],
+                     "window_s": result["config"]["max_window_s"],
+                     "candidate_windows": len(windows), "included_windows": len(included),
                      "contributing_quiet_periods": included.quiet_period_id.nunique(),
                      "unique_covered_min": union_duration_s(included) / 60,
                      "summed_window_min_counts_overlap": included.duration_s.sum() / 60,

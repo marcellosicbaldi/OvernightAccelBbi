@@ -192,17 +192,25 @@ python -m jupyterlab
 - Use [respiration.ipynb](offline_processing/respiration.ipynb) to compare
   pulse-foot intensity variation (RIIV), pulse amplitude modulation (RIAV), and pulse-period
   variation (RIFV) as PPG-derived respiratory signals. It uses the HRV quiet
-  policy (bursts ≥2 s, +1 s guard) with complete, non-overlapping 60-second
-  windows. RIIV and RIAV are measured on PPG filtered at 0.08–8 Hz using a
+  policy (bursts ≥2 s, +1 s guard) with complete, non-overlapping 30- or 60-second
+  windows. `analyze_respiration(..., estimator="fft", window_s=60)` keeps the
+  frequency-based default; `estimator="count_orig", window_s=30` selects
+  time-domain cycle estimation. Both parameters can also be set in the notebook.
+  RIIV and RIAV are measured on PPG filtered at 0.08–8 Hz using a
   third-order Butterworth applied forward/backward for zero phase. The shared
   `get_peak_onset` and its helpers match the local notebook implementation;
   respiration detects and measures pulses on this same 0.08–8 Hz waveform.
   Respiratory-signal filtering
-  and peak search use 9–25 breaths/min. Zero padding
-  gives a 0.05 breaths/min FFT grid; the unpadded spacing remains 1/min for
-  60 seconds of data. Configure the existing `verity_sense_path`; waveforms,
+  and FFT peak search use 9–25 breaths/min. Count-orig rates outside the band are
+  flagged, with detected extrema and accepted cycles saved for inspection.
+  Zero padding gives a 0.05 breaths/min FFT grid; unpadded spacing is 2/min for
+  30 s and 1/min for 60 s. Default beat support scales to 15/30 beats respectively;
+  explicit `min_beats` values remain fixed. Configure `verity_sense_path`; waveforms,
   spectra, rate/QC CSVs and comparisons stay under
-  `offline_processing/outputs/respiration/` with the `_60s_feet_9to25_ppg008to8_notebookdet` suffix.
+  `offline_processing/outputs/respiration/` with estimator/window-specific names.
+  Count-orig is adapted from RRest v2.0 (GPL-3.0-or-later; see the module and
+  `offline_processing/licenses/RRest-GPL-3.0.txt`). It uses our current signal
+  preprocessing and does not apply SmartFusion or reproduce the full RRest benchmark.
   Sleep is unverified, and method agreement is not reference respiratory accuracy.
 - The diary workbook needs `Date`, `lightsoff`, and `wakeup` columns. `Date` is the
   date of lights off, including after-midnight entries. The interval is time in

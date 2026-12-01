@@ -11,7 +11,7 @@ import pandas as pd
 from ppg_respiration import (METHODS, RespirationConfig, analyze_respiration, derive_features,
                             extract_period_features, rate_spectrum, respiration_availability,
                             respiration_quiet_periods, respiratory_runs, prepare_measurement_ppg,
-                            TIME_COLUMNS, _windows)
+                            rate_count_orig, configure_respiration, TIME_COLUMNS, _windows)
 from ppg_fiducials import get_peak_onset
 from respiration_plots import plot_comparison, plot_example, plot_waveforms, representative_window
 
@@ -62,6 +62,17 @@ def fake_extractor(table):
 
 
 class QuietPeriodTests(unittest.TestCase):
+    def test_short_windows_have_the_same_default_beat_density(self):
+        short = configure_respiration(window_s=30)
+        self.assertEqual(short.required_beats, 15)
+        self.assertEqual(RespirationConfig().required_beats, 30)
+        self.assertEqual(configure_respiration(RespirationConfig(min_beats=25), window_s=30).required_beats, 25)
+
+    def test_estimator_and_window_options_validate_before_extraction(self):
+        for args in ({"estimator": "unknown"}, {"window_s": 32}, {"window_s": True}):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                analyze_respiration(ppg_signal(90), bounds([(0,90)]), **args)
+
     def test_matches_hrv_short_burst_and_post_guard_rules(self):
         quiet, report = respiration_quiet_periods(bounds([(10, 12), (20, 21), (400, 402)]), bounds([(0, 1000)]))
         expected = bounds([(0, 10), (13, 400), (403, 1000)])
@@ -97,13 +108,14 @@ class QuietPeriodTests(unittest.TestCase):
                 RespirationConfig(**args)
 
     def test_fixed_windows_never_add_an_overlapping_end_anchor(self):
-        config = RespirationConfig()
-        for duration, count in ((59, 0), (60, 1), (61, 1), (119, 1), (120, 2), (130, 2), (180, 3)):
-            windows = _windows(START, START + pd.Timedelta(seconds=duration), config)
-            self.assertEqual(len(windows), count)
-            for i, (a, b) in enumerate(windows):
-                self.assertEqual((a - START).total_seconds(), i * 60)
-                self.assertEqual((b - a).total_seconds(), 60)
+        for size in (30,60):
+            config = configure_respiration(window_s=size)
+            for duration in (size-1,size,size+1,2*size-1,2*size,2*size+10,3*size):
+                windows = _windows(START, START + pd.Timedelta(seconds=duration), config)
+                self.assertEqual(len(windows), duration//size)
+                for i, (a, b) in enumerate(windows):
+                    self.assertEqual((a - START).total_seconds(), i * size)
+                    self.assertEqual((b - a).total_seconds(), size)
 
 
 class FeatureTests(unittest.TestCase):
@@ -252,10 +264,89 @@ class SpectrumTests(unittest.TestCase):
 
 
 class AnalysisTests(unittest.TestCase):
-    def analyze(self, table=None, config=RespirationConfig()):
+    def analyze(self, table=None, config=RespirationConfig(), **options):
         quiet, _ = respiration_quiet_periods(bounds([(0, 5), (650, 660), (1290, 1300)]), bounds([(0, 1300)]), config)
         return analyze_respiration(ppg_signal(1300), quiet, config,
-                                   feature_extractor=fake_extractor(features() if table is None else table))
+                                   feature_extractor=fake_extractor(features() if table is None else table), **options)
+
+    def test_both_estimators_and_window_lengths_preserve_geometry_and_rates(self):
+        for estimator in ("fft", "count_orig"):
+            for size in (30,60):
+                with self.subTest(estimator=estimator, size=size):
+                    result = self.analyze(estimator=estimator, window_s=size)
+                    windows = result["windows"]
+                    self.assertFalse(windows.empty)
+                    self.assertTrue(windows.duration_s.eq(size).all())
+                    self.assertTrue(windows.n_grid_samples.eq(size*4).all())
+                    self.assertTrue(windows.estimator.eq(estimator).all())
+                    self.assertTrue(windows.min_beats_required.eq(size//2).all())
+                    self.assertEqual(result["config"]["step_s"],size)
+                    unique = windows.drop_duplicates("window_id").sort_values("start")
+                    self.assertTrue((unique.start.iloc[1:].to_numpy()>=unique.end.iloc[:-1].to_numpy()).all())
+                    for row in unique.itertuples():
+                        period = result["periods"].loc[row.quiet_period_id]
+                        self.assertGreaterEqual(row.start,period.start)
+                        self.assertLessEqual(row.end,period.end)
+                    for method in METHODS:
+                        rates=windows.loc[windows.included & windows.method.eq(method),"rate_bpm"]
+                        self.assertGreater(len(rates),0)
+                        self.assertAlmostEqual(rates.median(),12,delta=.5)
+                    if estimator=="count_orig":
+                        self.assertTrue(result["spectra"].empty)
+                        self.assertTrue(windows.n_fft.isna().all())
+                        self.assertFalse(result["cycles"].empty)
+                        self.assertFalse(result["extrema"].empty)
+                    else:
+                        self.assertTrue(result["cycles"].empty)
+                        self.assertTrue(windows.n_valid_cycles.isna().all())
+                        np.testing.assert_allclose(windows.unpadded_bin_spacing_bpm,60/size)
+
+    def test_count_orig_does_not_apply_spectral_quality_screens(self):
+        result=self.analyze(config=RespirationConfig(min_peak_power_fraction=1), estimator="count_orig", window_s=30)
+        self.assertTrue(result["windows"].included.any())
+        self.assertFalse(result["windows"].exclusion_reason.str.contains("spectral|search_boundary").any())
+
+    def test_count_orig_keeps_out_of_band_candidates_but_withholds_screened_rate(self):
+        table=features()
+        t=(table.foot_time-START).dt.total_seconds()
+        table["RIIV"]=1000+20*np.sin(2*np.pi*.1*t)
+        result=self.analyze(table,estimator="count_orig",window_s=60)
+        rows=result["windows"].loc[result["windows"].method.eq("RIIV")]
+        outside=rows.loc[(rows.candidate_rate_bpm<9)|(rows.candidate_rate_bpm>25)]
+        self.assertGreater(len(outside),0)
+        self.assertTrue(outside.exclusion_reason.str.contains("rate_outside_respiratory_band").all())
+        self.assertTrue(outside.rate_bpm.isna().all())
+
+    def test_overrides_are_immutable_and_refresh_quiet_period_availability(self):
+        config=RespirationConfig(estimator="count_orig")
+        quiet=bounds([(0,55),(80,200)])
+        quiet["long_enough"]=False
+        quiet["geometric_windows"]=0
+        result=analyze_respiration(ppg_signal(220,frequency=.17),quiet,config, estimator="fft",window_s=30)
+        self.assertEqual(config.max_window_s,60)
+        self.assertEqual(config.estimator,"count_orig")
+        self.assertEqual(result["config"]["estimator"],"fft")
+        self.assertEqual(result["periods"].geometric_windows.tolist(),[1,4])
+        self.assertTrue(result["periods"].long_enough.all())
+
+    def test_empty_count_orig_result_has_diagnostic_schemas(self):
+        result=analyze_respiration(ppg_signal(90),bounds([]),estimator="count_orig",window_s=30)
+        self.assertTrue(result["windows"].empty)
+        self.assertIn("n_valid_cycles",result["windows"])
+        self.assertIn("trough",result["cycles"])
+        self.assertIn("retained",result["extrema"])
+
+    def test_representative_plot_supports_time_domain_and_short_spectra(self):
+        raw=ppg_signal(180,frequency=.17)
+        for estimator in ("fft","count_orig"):
+            result=analyze_respiration(raw,bounds([(0,180)]),estimator=estimator,window_s=30)
+            figure=plot_example(raw,result)
+            figure.canvas.draw()
+            title=figure.axes[3].get_title()
+            self.assertIn("Count-orig" if estimator=="count_orig" else "30 s",title)
+            if estimator=="fft":
+                self.assertIn("2/min",title)
+            plt.close(figure)
 
     def test_windows_remain_inside_one_period_and_continuous_run(self):
         result = self.analyze()
@@ -278,11 +369,13 @@ class AnalysisTests(unittest.TestCase):
         table = features()
         a, b = START + pd.Timedelta(seconds=200), START + pd.Timedelta(seconds=220)
         table.loc[(table.pp_time >= a) & (table.pp_time < b), "valid"] = False
-        result = self.analyze(table)
-        for window in result["windows"].itertuples():
-            self.assertFalse(window.start < b and window.end > a)
-        for _, run in result["signals"].groupby("signal_run_id"):
-            self.assertFalse(run.time.min() < a and run.time.max() > b)
+        for estimator in ("fft","count_orig"):
+            for size in (30,60):
+                result = self.analyze(table,estimator=estimator,window_s=size)
+                for window in result["windows"].itertuples():
+                    self.assertFalse(window.start < b and window.end > a)
+                for _, run in result["signals"].groupby("signal_run_id"):
+                    self.assertFalse(run.time.min() < a and run.time.max() > b)
 
     def test_short_masked_gap_is_reported_and_quality_threshold_is_applied(self):
         table = features()

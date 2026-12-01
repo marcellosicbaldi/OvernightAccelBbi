@@ -72,7 +72,7 @@ def plot_recording(detection, result, raw_ppg):
                 title=f"{config.raw_highpass_hz:g}–{config.raw_lowpass_hz:g} Hz PPG; quiet-period onsets and peaks; movement bursts in red")
     axes[1].legend(ncol=4, fontsize=9, loc="upper right")
     axes[2].set(ylabel="Estimated breaths/min", xlabel="Polar sensor clock (declared UTC)",
-                title="Quality-screened RIIV, RIAV and RIFV estimates; lines within continuous quiet runs")
+                title=f"Quality-screened RIIV, RIAV and RIFV: {config.estimator}, {config.max_window_s:g} s windows; lines within quiet runs")
     if axes[2].lines:
         axes[2].legend(ncol=3, loc="upper right")
     fig.tight_layout()
@@ -89,6 +89,8 @@ def plot_example(raw_ppg, result, selected=None):
         return fig
     row = selected.iloc[0]
     preview_end = min(row.start + pd.Timedelta(seconds=30), row.end)
+    preview_s = (preview_end - row.start).total_seconds()
+    estimator = result["config"].get("estimator", "fft")
     period = result["periods"].loc[row.quiet_period_id]
     raw_period = raw_ppg.loc[(raw_ppg.index >= period.start) & (raw_ppg.index < period.end)]
     measurement = prepare_measurement_ppg(raw_period, RespirationConfig(**result["config"]))
@@ -102,7 +104,7 @@ def plot_example(raw_ppg, result, selected=None):
         axes[0].scatter((points[time] - row.start).dt.total_seconds(), points[value], marker=marker, s=20,
                          label="Measured " + value.removeprefix("raw_"))
     axes[0].plot((points.foot_time - row.start).dt.total_seconds(), points.RIIV, "o-", ms=2, label="RIIV feet")
-    axes[0].set(title=f"Window {row.window_id}, quiet period {row.quiet_period_id}: {row.start:%Y-%m-%d %H:%M:%S} — measurement PPG, 30 s detail",
+    axes[0].set(title=f"Window {row.window_id}, quiet period {row.quiet_period_id}: {row.start:%Y-%m-%d %H:%M:%S} — measurement PPG, {preview_s:g} s detail",
                 ylabel="Filtered PPG (optical units)", xlabel="Seconds from window start")
     axes[0].legend(ncol=4, fontsize=9)
     data = result["signals"]
@@ -114,23 +116,39 @@ def plot_example(raw_ppg, result, selected=None):
             sd = values.std(ddof=0)
             if sd > 0:
                 ax.plot(seconds, (values - values.mean()) / sd, color=COLORS[method], lw=.9, label=method)
-        spectrum = result["spectra"].loc[(result["spectra"].window_id == row.window_id)
-                                         & (result["spectra"].method == method)]
-        if not spectrum.empty:
-            area = spectrum.power.sum()
-            metrics = selected.loc[selected.method == method].iloc[0]
+        metrics = selected.loc[selected.method == method].iloc[0]
+        if estimator == "fft":
+            spectrum = result["spectra"].loc[(result["spectra"].window_id == row.window_id)
+                                             & (result["spectra"].method == method)]
             label = f"{method}: {metrics.candidate_rate_bpm:.2f}/min" + ("" if metrics.included else " (QC rejected)")
-            axes[3].plot(spectrum.frequency_hz * 60, spectrum.power / area, color=COLORS[method], label=label)
+            if not spectrum.empty:
+                axes[3].plot(spectrum.frequency_hz * 60, spectrum.power / spectrum.power.sum(),
+                             color=COLORS[method], label=label)
+        else:
+            cycles = result["cycles"].loc[(result["cycles"].window_id == row.window_id)
+                                          & (result["cycles"].method == method)]
+            times = cycles.start + (cycles.end - cycles.start) / 2 if not cycles.empty else pd.Series(dtype="datetime64[ns, UTC]")
+            label = f"{method}: {metrics.candidate_rate_bpm:.2f}/min, {len(cycles)} cycles" + ("" if metrics.included else " (QC rejected)")
+            seconds = (times - row.start).dt.total_seconds()
+            axes[3].plot(seconds, 60 / cycles.duration_s.astype(float), "o", ms=3,
+                         color=COLORS[method], label=label)
+            if np.isfinite(metrics.candidate_rate_bpm):
+                axes[3].axhline(metrics.candidate_rate_bpm, ls="--", lw=.7, color=COLORS[method])
     axes[1].set(title="Pulse-foot intensity (RIIV), pulse amplitude (RIAV), and pulse period (RIFV); separately standardized",
                 ylabel="Unfiltered (z)", xlabel="Seconds within window")
-    axes[2].set(title="9–25 breaths/min bandpass, zero phase; these filtered signals feed the frequency estimator",
+    low, high = np.asarray(result["config"]["respiratory_band_hz"]) * 60
+    axes[2].set(title=f"{low:g}–{high:g} breaths/min bandpass, zero phase; these filtered signals feed {estimator}",
                 ylabel="Respiratory surrogate (z)", xlabel="Seconds within window")
     axes[1].legend(ncol=3)
-    low, high = np.asarray(result["config"]["respiratory_band_hz"]) * 60
-    axes[3].set(title=(f"Filtered-window Hann spectra: zero-padded grid ≤{result['config']['fft_grid_spacing_bpm']:g}/min; "
-                       "60 s data give 1/min unpadded bin spacing"), xlim=(low, high),
-                xlabel="Frequency (breaths/min)", ylabel="Fraction of band power/bin")
-    axes[3].legend()
+    if estimator == "fft":
+        axes[3].set(title=(f"Filtered-window Hann spectra: FFT grid ≤{result['config']['fft_grid_spacing_bpm']:g}/min; "
+                           f"{row.duration_s:g} s data give {60 / row.duration_s:g}/min unpadded spacing"), xlim=(low, high),
+                    xlabel="Frequency (breaths/min)", ylabel="Fraction of band power/bin")
+    else:
+        axes[3].set(title="Count-orig: accepted cycle rates; dashed lines = 60 / mean cycle duration",
+                    xlabel="Seconds within window", ylabel="Breaths/min", xlim=(0, row.duration_s))
+    if axes[3].get_legend_handles_labels()[0]:
+        axes[3].legend()
     fig.tight_layout()
     return fig
 
