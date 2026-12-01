@@ -4,6 +4,7 @@ RIIV = baseline wander, RIAV = pulse amplitude, RIFV = pulse period (RSA proxy).
 These are respiratory surrogates, not reference respiration or validated rates.
 """
 from dataclasses import asdict, dataclass, replace
+from itertools import combinations
 
 import numpy as np
 import pandas as pd
@@ -486,6 +487,73 @@ def analyze_respiration(ppg, quiet, config=RespirationConfig(), feature_extracto
     return {"periods": periods, "features": pd.concat(all_features, ignore_index=True) if all_features else pd.DataFrame(),
             "signals": signals, "windows": windows, "spectra": spectra, "cycles": cycles, "extrema": extrema,
             "period_rates": period_rates, "comparison": comparison, "methods": METHODS, "config": asdict(config)}
+
+
+def fuse_respiration(result, *, pair_threshold_bpm=.5, std_threshold_bpm=3.):
+    """Fuse QC-passing rates from analyze_respiration, without changing result.
+
+    For each window, first average the closest pair if its absolute difference
+    is strictly below pair_threshold_bpm. This can use two available methods.
+    Otherwise require all three methods and average them only if their sample
+    SD (ddof=1) is <= std_threshold_bpm. Rejected rates remain NaN.
+    Exact pair ties follow METHODS order: RIIV/RIAV, RIIV/RIFV, RIAV/RIFV.
+
+    Return one diagnostic row per window, with the final estimate in rate_bpm.
+    This is the user's modified fusion rule, not RRest's original SmartFusion.
+    """
+    if (not np.isfinite(pair_threshold_bpm) or pair_threshold_bpm <= 0
+            or not np.isfinite(std_threshold_bpm) or std_threshold_bpm < 0):
+        raise ValueError("Fusion needs a positive pair threshold and nonnegative SD threshold")
+    windows = result["windows"]
+    metadata = ["quiet_period_id", "signal_run_id", "estimator", "start", "end", "duration_s"]
+    columns = ["window_id", *metadata, *[method + "_rate_bpm" for method in METHODS],
+               "n_available", "closest_pair", "pair_difference_bpm", "std_bpm",
+               "selected_methods", "fusion_rule", "rate_bpm", "included", "exclusion_reason"]
+    if windows.duplicated(["window_id", "method"]).any():
+        raise ValueError("Fusion needs at most one estimate per method and window")
+    if not windows.method.isin(METHODS).all():
+        raise ValueError("Fusion only accepts RIIV, RIAV and RIFV estimates")
+    if windows.groupby("window_id")[metadata].nunique(dropna=False).gt(1).any().any():
+        raise ValueError("Methods must describe the same window, quiet period and signal run")
+
+    records = []
+    for window_id, group in windows.groupby("window_id", sort=True):
+        by_method = group.set_index("method")
+        rates = by_method.rate_bpm.reindex(METHODS).where(by_method.included.reindex(METHODS, fill_value=False))
+        rates = rates.where(np.isfinite(rates))
+        available = rates.dropna()
+        row = {"window_id": window_id, **group.iloc[0][metadata].to_dict(),
+               **{method + "_rate_bpm": rates[method] for method in METHODS},
+               "n_available": len(available), "closest_pair": "", "pair_difference_bpm": np.nan,
+               "std_bpm": float(available.std(ddof=1)) if len(available) == 3 else np.nan,
+               "selected_methods": "", "fusion_rule": "rejected", "rate_bpm": np.nan,
+               "included": False, "exclusion_reason": "fewer_than_two_estimates"}
+        if len(available) >= 2:
+            pair = min(combinations(available.index, 2), key=lambda pair: abs(rates[pair[0]] - rates[pair[1]]))
+            row["closest_pair"] = ";".join(pair)
+            row["pair_difference_bpm"] = float(abs(rates[pair[0]] - rates[pair[1]]))
+            # Decimal FFT rates can subtract to 0.499999999999998 at a true
+            # 0.5 boundary. Treat numerical equality as equality, not agreement.
+            at_boundary = np.isclose(row["pair_difference_bpm"], pair_threshold_bpm, rtol=1e-12, atol=0)
+            if row["pair_difference_bpm"] < pair_threshold_bpm and not at_boundary:
+                row.update(selected_methods=";".join(pair), fusion_rule="closest_pair",
+                           rate_bpm=float(rates.loc[list(pair)].mean()), included=True, exclusion_reason="")
+            elif len(available) == 3 and row["std_bpm"] <= std_threshold_bpm:
+                row.update(selected_methods=";".join(METHODS), fusion_rule="three_method_mean",
+                           rate_bpm=float(available.mean()), included=True, exclusion_reason="")
+            else:
+                row["exclusion_reason"] = ("method_disagreement" if len(available) == 3
+                                           else "no_agreeing_pair_and_missing_estimate")
+        records.append(row)
+    fused = pd.DataFrame(records, columns=columns)
+    fused["included"] = fused.included.astype(bool)
+    for name in ("start", "end"):
+        fused[name] = pd.to_datetime(fused[name], utc=True)
+    fused.attrs = {"pair_threshold_bpm": float(pair_threshold_bpm),
+                   "std_threshold_bpm": float(std_threshold_bpm), "std_ddof": 1,
+                   "input_rates": "QC-passing rate_bpm only",
+                   "pair_tie_order": [";".join(pair) for pair in combinations(METHODS, 2)]}
+    return fused
 
 
 def respiration_availability(result):

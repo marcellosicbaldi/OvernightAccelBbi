@@ -214,7 +214,17 @@ python -m jupyterlab
   `offline_processing/outputs/respiration/` with estimator/window-specific names.
   Count-orig is adapted from RRest v2.0 (GPL-3.0-or-later; see the module and
   `offline_processing/licenses/RRest-GPL-3.0.txt`). It uses our current signal
-  preprocessing and does not apply SmartFusion or reproduce the full RRest benchmark.
+  preprocessing and does not reproduce the full RRest benchmark.
+  `fusion = fuse_respiration(result)` separately combines QC-passing rates:
+  use the closest pair's mean if their difference is strictly <0.5 breaths/min;
+  otherwise require all three and use their mean if sample SD is ≤3 breaths/min.
+  Other windows remain NaN. A close pair can supply a rate when the third method
+  is unavailable; exact pair ties follow RIIV/RIAV, RIIV/RIFV, RIAV/RIFV order.
+  Both thresholds are configurable keyword arguments. This is a modified
+  fusion rule, not RRest's original SmartFusion. The notebook exports
+  `fused_window_rates.csv` with contributing methods and decision diagnostics.
+  `plot_recording(detection, result, raw_ppg, fusion=fusion)` shows filtered PPG
+  with movement bursts, the three method rates, and the final fused rate.
   Sleep is unverified, and method agreement is not reference respiratory accuracy.
 - The diary workbook needs `Date`, `lightsoff`, and `wakeup` columns. `Date` is the
   date of lights off, including after-midnight entries. The interval is time in

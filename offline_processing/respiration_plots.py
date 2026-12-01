@@ -1,9 +1,9 @@
-"""Plotting for respiration.ipynb; no extraction or quality decisions here."""
+"""Plotting for respiration.ipynb; processing and fusion rules live in ppg_respiration."""
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 
-from ppg_respiration import COLORS, METHODS, RespirationConfig, prepare_measurement_ppg
+from ppg_respiration import COLORS, METHODS, RespirationConfig, fuse_respiration, prepare_measurement_ppg
 
 
 def representative_window(result, window_id=None):
@@ -23,21 +23,19 @@ def representative_window(result, window_id=None):
     return selected
 
 
-def plot_recording(detection, result, raw_ppg):
-    """ACC, filtered PPG with paired fiducials, and RIIV/RIAV/RIFV window rates.
+def plot_recording(detection, result, raw_ppg, fusion=None):
+    """Filtered PPG with fiducials/bursts, method rates, and the final fused rate.
 
     Reconstruct the analysis waveform within each detected quiet period so
     the fiducials sit on the exact PPG used to measure them. A whole-recording
     filtered trace supplies movement/unanalyzed context outside those periods.
-    Rate lines join successive windows within a run, breaking at QC exclusions.
+    Rate lines join successive windows within a run, breaking at exclusions.
+    Pass fuse_respiration(result, ...) to display custom fusion thresholds;
+    otherwise use that function's defaults. No accelerometer panel is drawn.
     """
     fig, axes = plt.subplots(3, 1, sharex=True, figsize=(15, 8))
-    for part in detection["signals"]:
-        series = part["magnitude"].iloc[::10]
-        axes[0].plot(series.index, series, color=".35", lw=.5)
     for i, burst in enumerate(detection["bursts"].itertuples()):
-        axes[0].axvspan(burst.start, burst.end, color="tab:red", alpha=.3)
-        axes[1].axvspan(burst.start, burst.end, color="tab:red", alpha=.3,
+        axes[0].axvspan(burst.start, burst.end, color="tab:red", alpha=.3,
                        label="Movement bursts" if i == 0 else "_nolegend_")
 
     config = RespirationConfig(**result["config"])
@@ -50,31 +48,38 @@ def plot_recording(detection, result, raw_ppg):
             waveform = prepare_measurement_ppg(raw_period, config)
             # NumPy datetimes avoid per-sample Python datetime conversion for
             # the full-rate overnight trace; timezone-aware inputs map to UTC.
-            axes[1].plot(waveform.index.to_numpy(dtype="datetime64[ns]"), waveform, color=".35", lw=.5)
+            axes[0].plot(waveform.index.to_numpy(dtype="datetime64[ns]"), waveform, color=".35", lw=.5)
             context.loc[(context.index >= period.start) & (context.index < period.end)] = np.nan
-        axes[1].scatter(features.foot_time, features.raw_foot, marker="v", s=9,
+        axes[0].scatter(features.foot_time, features.raw_foot, marker="v", s=9,
                         color="tab:orange", alpha=.7, zorder=3, label="Onsets")
-        axes[1].scatter(features.pwa_time, features.raw_peak, marker="^", s=9,
+        axes[0].scatter(features.pwa_time, features.raw_peak, marker="^", s=9,
                         color="tab:blue", alpha=.7, zorder=3, label="Peaks")
-    axes[1].plot(context.index.to_numpy(dtype="datetime64[ns]"), context, color=".35", lw=.5,
+    axes[0].plot(context.index.to_numpy(dtype="datetime64[ns]"), context, color=".35", lw=.5,
                  label=f"PPG ({config.raw_highpass_hz:g}–{config.raw_lowpass_hz:g} Hz)")
 
     for method in METHODS:
         part = result["windows"].loc[result["windows"].method == method].sort_values("start")
         label = method
         for _, run in part.groupby(["quiet_period_id", "signal_run_id"], sort=False):
-            axes[2].plot(run.start + (run.end - run.start) / 2,
+            axes[1].plot(run.start + (run.end - run.start) / 2,
                          run.rate_bpm.where(run.included), "o-", ms=3, lw=.8,
                          alpha=.75, color=COLORS[method], label=label)
             label = "_nolegend_"
-    axes[0].set(ylabel="ACC magnitude (g)", title="Whole Polar recording; sleep unverified — all detected bursts in red")
-    axes[1].set(ylabel="Filtered PPG (optical units)",
-                title=f"{config.raw_highpass_hz:g}–{config.raw_lowpass_hz:g} Hz PPG; quiet-period onsets and peaks; movement bursts in red")
-    axes[1].legend(ncol=4, fontsize=9, loc="upper right")
-    axes[2].set(ylabel="Estimated breaths/min", xlabel="Polar sensor clock (declared UTC)",
+    fusion = fuse_respiration(result) if fusion is None else fusion
+    for _, run in fusion.sort_values("start").groupby(["quiet_period_id", "signal_run_id"], sort=False):
+        axes[2].plot(run.start + (run.end - run.start) / 2,
+                     run.rate_bpm.where(run.included), "o-", ms=3, lw=.9, color=".15")
+    axes[0].set(ylabel="Filtered PPG (optical units)",
+                title=f"{config.raw_highpass_hz:g}–{config.raw_lowpass_hz:g} Hz PPG; onsets, peaks and movement bursts; sleep unverified")
+    axes[0].legend(ncol=4, fontsize=9, loc="upper right")
+    axes[1].set(ylabel="Estimated breaths/min",
                 title=f"Quality-screened RIIV, RIAV and RIFV: {config.estimator}, {config.max_window_s:g} s windows; lines within quiet runs")
-    if axes[2].lines:
-        axes[2].legend(ncol=3, loc="upper right")
+    if axes[1].lines:
+        axes[1].legend(ncol=3, loc="upper right")
+    axes[2].set(ylabel="Fused breaths/min", xlabel="Polar sensor clock (declared UTC)",
+                title="Final respiratory rate: closest agreeing pair, then three-method mean")
+    if not fusion.included.any():
+        axes[2].text(.5, .5, "No windows passed fusion", ha="center", transform=axes[2].transAxes)
     fig.tight_layout()
     return fig
 
