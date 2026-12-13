@@ -198,11 +198,8 @@ python -m jupyterlab
   time-domain cycle estimation. Both parameters can also be set in the notebook.
   RIIV and RIAV are measured on PPG filtered at 0.08–8 Hz using a
   third-order Butterworth applied forward/backward for zero phase. The shared
-  `ppg_fiducials.MSPTDfast` matches the supplied `polar_hr_r2_v2.ipynb`
-  detector (2024/v1, 8-second windows). `get_peak_onset` pairs each detected
-  foot with the highest detected peak before the next foot; unpaired landmarks
-  are omitted. Respiration detects and measures pulses on this same 0.08–8 Hz
-  waveform. Polar and quiet-period CCF also use the shared MSPTDfast detector.
+  `get_peak_onset` and its helpers match the local notebook implementation;
+  respiration detects and measures pulses on this same 0.08–8 Hz waveform.
   RIIV is the mean of each foot and subsequent peak, normalized by the mean
   amplitude of valid pulses within that quiet period, at the foot–peak time
   midpoint. Beat exports retain `raw_baseline` in optical units and `riiv_time`;

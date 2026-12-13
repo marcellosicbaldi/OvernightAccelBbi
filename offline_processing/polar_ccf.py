@@ -136,7 +136,7 @@ def prepare_ppg(ppg, *, fs=55, ppg_band_hz=(.5, 8), polarity=-1, max_raw_gap_s=.
 
 def extract_beats(ppg, *, fs=55, config=CCFConfig(), polarity=-1,
                   max_raw_gap_s=.1, edge_guard_s=5, ppg_band_hz=(.5, 8)):
-    """Run MSPTDfast and pair detected feet/peaks on the filtered PPG waveform.
+    """Run the notebook's get_peak_onset on the chosen filtered PPG waveform.
 
     Detection and optical measurements share this exact regularized waveform.
     The default CCF band is 0.5-8 Hz; respiration uses 0.08-8 Hz. PP is onset to
@@ -151,7 +151,7 @@ def extract_beats(ppg, *, fs=55, config=CCFConfig(), polarity=-1,
     try:
         peaks, feet = get_peak_onset(filtered.to_numpy(), fs)
     except (ValueError, IndexError, ZeroDivisionError) as error:
-        raise ValueError(f"MSPTDfast pulse detector failed: {error}") from error
+        raise ValueError(f"Notebook pulse detector failed: {error}") from error
     peaks, feet = np.asarray(peaks, dtype=int), np.asarray(feet, dtype=int)
     if len(peaks) < 3:
         raise ValueError("Too few paired pulses; inspect channel, polarity and waveform")
@@ -159,7 +159,7 @@ def extract_beats(ppg, *, fs=55, config=CCFConfig(), polarity=-1,
             or (peaks < 0).any() or (feet < 0).any()
             or (peaks >= len(grid)).any() or (feet >= len(grid)).any()
             or (np.diff(peaks) <= 0).any() or (np.diff(feet) <= 0).any()):
-        raise ValueError("MSPTDfast detector returned invalid paired sample indices")
+        raise ValueError("Notebook detector returned invalid paired sample indices")
     # PP for pulse i spans foot[i-1] to foot[i]; PWA belongs to pulse i.
     pp = np.diff(grid[feet].asi8) / 1e9
     midpoint = grid[feet[:-1]] + (grid[feet[1:]] - grid[feet[:-1]]) / 2
@@ -181,8 +181,7 @@ def extract_beats(ppg, *, fs=55, config=CCFConfig(), polarity=-1,
     })
     quality.update({"paired_pulses": len(peaks), "beat_rows": len(beats),
                "bad_beat_rows": int((~beats.valid).sum()), "polarity": polarity,
-               "detector_implementation": "ppg_fiducials.MSPTDfast (2024/v1)",
-               "detector_pairing": "highest detected peak between consecutive detected feet",
+               "detector_implementation": "respiration notebook get_peak_onset",
                "edge_guard_s": edge_guard_s,
                "pwa_peak_minus_foot_median_s": float(np.median((peaks - feet) / fs)),
                "hr_pp_time_assignment": "onset interval midpoint; PWA at paired peak"})

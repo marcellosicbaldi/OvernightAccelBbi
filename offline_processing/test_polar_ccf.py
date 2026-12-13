@@ -210,7 +210,8 @@ class PulseTests(unittest.TestCase):
         self.assertEqual(len(peaks), len(feet))
         self.assertTrue((feet < peaks).all())
         self.assertTrue((peaks[:-1] < feet[1:]).all())
-        # The waveform edge guard excludes boundary intervals after pairing.
+        # Preserve the notebook detector's first-onset behavior. The shared
+        # extractor must exclude that unsupported boundary interval with QC.
         raw = pd.Series(-np.sin(2*np.pi*t), index=START + pd.to_timedelta(t, unit="s"))
         beats, _, _ = extract_beats(raw)
         self.assertFalse(beats.valid.iloc[0])
@@ -222,12 +223,12 @@ class PulseTests(unittest.TestCase):
             with self.subTest(band=band), self.assertRaisesRegex(ValueError, "filter band"):
                 extract_beats(raw, ppg_band_hz=band)
 
-    def test_msptdfast_failure_becomes_a_period_diagnostic(self):
+    def test_notebook_detector_failure_becomes_a_period_diagnostic(self):
         from unittest.mock import patch
         t = np.arange(55 * 30) / 55
         raw = pd.Series(np.sin(2*np.pi*t), index=START + pd.to_timedelta(t, unit="s"))
         with patch("polar_ccf.get_peak_onset", side_effect=IndexError("no candidate peaks")):
-            with self.assertRaisesRegex(ValueError, "MSPTDfast pulse detector failed"):
+            with self.assertRaisesRegex(ValueError, "Notebook pulse detector failed"):
                 extract_beats(raw)
 
     def test_sensor_clock_labels_without_moving_samples(self):

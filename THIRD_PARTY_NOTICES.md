@@ -1,24 +1,11 @@
 # Third-party notices
 
-## NeuroKit / Kubios-style artifact classification and MSPTDfast
+## NeuroKit / Kubios-style artifact classification
 
 `offline_processing/gp_hrv_artifacts.py` contains the interval-based adaptation
 of NeuroKit's Lipponen–Tarvainen artifact classifier from the user's GP_pipeline.
 The classifier functions are retained unchanged from that local source. This
 project uses artifact indices only and does not invoke its peak-correction code.
-
-`offline_processing/ppg_fiducials.py` adapts the NeuroKit-derived `MSPTDfast`
-function supplied in `polar_hr_r2_v2.ipynb` (2024/v1, 8-second windows).
-The reference function SHA-256 is
-`1b3218fb5be8fb64fd3e0428148d55fe744c36c4d0e932fa39494b9905f2848d`.
-Changes vectorize the same scalogram comparisons, validate inputs, handle
-short windows and clip refinement searches at waveform boundaries. A separate
-adapter pairs existing feet and peaks for optical features. The reference's
-downsampling and refinement tolerance are retained, including its use of the
-downsampled rate to calculate the tolerance in original waveform samples.
-
-Reference: Charlton et al. (2024), MSPTDfast: An Efficient Photoplethysmography
-Beat Detection Algorithm, https://doi.org/10.1101/2024.07.18.24310627.
 
 Original project: https://github.com/neuropsychology/NeuroKit
 Reference: Lipponen & Tarvainen (2019), https://doi.org/10.1080/03091902.2019.1640306
