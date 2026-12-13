@@ -220,7 +220,7 @@ def prepare_measurement_ppg(ppg, config=RespirationConfig()):
 def extract_period_features(ppg, config=RespirationConfig()):
     """Detect and measure on the same 0.08-8 Hz zero-phase PPG.
 
-    Call the notebook's get_peak_onset through the shared extraction pipeline.
+    Call MSPTDfast through the shared extraction and foot/peak pairing pipeline.
     RIIV uses the mean intensity at each returned foot/peak pair (RRest XB1);
     RIAV and RIFV use the same paired detections. No additional fiducial
     refinement or second PPG filter.
